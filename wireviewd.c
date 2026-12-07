@@ -339,6 +339,9 @@ static struct wv_device g_devs[MAX_DEVICES];
  * it has one instance, which only the primary device feeds. */
 static int g_hwmon_legacy;
 
+/* HWMON_DEV was missing at the last scan: devices run without hwmon. */
+static int g_no_hwmon;
+
 /* Write-command auth for the HTTP POST /command endpoint. */
 static char g_secret[128];      /* shared HMAC secret; empty => writes disabled */
 
@@ -3243,7 +3246,7 @@ static void hwmon_attach(struct wv_device *d)
 	const char *ed;
 	int fd;
 
-	if (d->hwmon_fd >= 0)
+	if (d->hwmon_fd >= 0 || g_no_hwmon)
 		return;
 	fd = open(HWMON_DEV, O_WRONLY | O_CLOEXEC);
 	if (fd < 0) {
@@ -3437,7 +3440,7 @@ static void device_disconnect(struct wv_device *d)
  * paths only those are considered, else every WireView ttyACM. */
 static void rescan(char user_paths[][256], int nuser, int interval_ms)
 {
-	static int said_none, said_no_hwmon;
+	static int said_none;
 	struct wv_candidate cands[2 * MAX_DEVICES];
 	int n, pending = 0;
 
@@ -3465,18 +3468,29 @@ static void rescan(char user_paths[][256], int nuser, int interval_ms)
 		return;
 	}
 	said_none = 0;
+
+	/* Without the module (not built, or refused by Secure Boot lockdown)
+	 * devices still run, readings going to the socket and HTTP only.
+	 * When it shows up, the devices already up bind to it. */
+	if (access(HWMON_DEV, W_OK) < 0) {
+		if (!g_no_hwmon) {
+			fprintf(stderr, "wireviewd: %s not available (load wireview_hwmon module); "
+				"serving readings over the socket and HTTP only\n", HWMON_DEV);
+			wlog("WARN", "%s not available: serving readings over the socket "
+			     "and HTTP only", HWMON_DEV);
+		}
+		g_no_hwmon = 1;
+	} else if (g_no_hwmon) {
+		g_no_hwmon = 0;
+		printf("wireviewd: %s available, devices feed hwmon\n", HWMON_DEV);
+		wlog("INFO", "%s available: devices feed hwmon", HWMON_DEV);
+		for (int j = 0; j < MAX_DEVICES; j++)
+			if (dev_connected(&g_devs[j]))
+				hwmon_attach(&g_devs[j]);
+	}
+
 	if (!pending)
 		return;
-
-	/* Check hwmon module is loaded */
-	if (access(HWMON_DEV, W_OK) < 0) {
-		if (!said_no_hwmon)
-			fprintf(stderr, "wireviewd: %s not available (load wireview_hwmon module)\n",
-				HWMON_DEV);
-		said_no_hwmon = 1;
-		return;
-	}
-	said_no_hwmon = 0;
 
 	for (int i = 0; i < n; i++) {
 		int have = 0;
