@@ -1172,6 +1172,58 @@ exit 74
           "multi: the WireView II is reported once", log[-400:])
 
 
+def run_no_hwmon(tmp):
+    """No /dev/wireview-hwmon (the module is not loaded, or Secure Boot
+    lockdown refused it): the device still runs and its readings reach
+    HTTP; once the module shows up the running device feeds it, with no
+    reconnect."""
+    hwpath = os.path.join(tmp, "hwmon")
+    if os.path.exists(hwpath):
+        os.unlink(hwpath)
+    port = free_port()
+    with open(os.path.join(tmp, "config"), "w") as f:
+        f.write(f"remote_enabled=1\nbind=127.0.0.1\nport={port}\n")
+    dev = fd.FakeWireView(fw_version=FW_VERSION, uid=UID, build=BUILD,
+                          sensors=fd.pack_sensors(pins=PINS))
+    dev.start()
+    out = open(os.path.join(tmp, "daemon_nohwmon.out"), "w")
+    daemon = subprocess.Popen(
+        [os.path.join(tmp, "wireviewd"), "-i", "100", "-d", dev.path],
+        env=daemon_env(), stdout=out, stderr=subprocess.STDOUT)
+    hwmon = None
+    try:
+        def sensors():
+            if http_refused(port):
+                return []
+            return json.loads(http_get(port, "/sensors")[2])["devices"]
+        check(wait_until(lambda: sensors(), 10),
+              "no hwmon: the device runs and GET /sensors carries it")
+        d = sensors()[0] if sensors() else {}
+        check(d.get("id") == UID_HEX, "no hwmon: GET /sensors names the device",
+              str(d)[:200])
+        text = open(out.name).read()
+        check("serving readings over the socket and HTTP only" in text and
+              "(no hwmon)" in text and "failed to open" not in text,
+              "no hwmon: reported once, without an open error per device",
+              text[-400:])
+        polls = dev.polls
+        hwmon = HwmonSink(hwpath)
+        # The next scan (every 3 s) finds the module.
+        check(wait_until(lambda: hwmon.size() >= 3 * 156, 10),
+              "no hwmon: the running device feeds the module once it appears",
+              f"{hwmon.size()} hwmon bytes")
+        check(dev.polls > polls and daemon.poll() is None,
+              "no hwmon: the device kept running when the module appeared")
+        check("devices feed hwmon" in open(out.name).read(),
+              "no hwmon: the module's arrival is reported")
+    finally:
+        stop_daemon(daemon, "no-hwmon daemon")
+        out.close()
+        dev.stop()
+        if hwmon:
+            hwmon.stop()
+
+
 def run_listener_retry(tmp):
     """The listener's port is taken when the daemon starts (WireView Mini
     publishes on 9876 itself until it sees the daemon): the daemon starts
@@ -1776,7 +1828,8 @@ def main():
         build(tmp, group or NO_GROUP)
         check_fake_reassembly()
         for step in (run, run_noctua, run_wireview2, run_reload,
-                     run_listener_retry, run_unprivileged, run_multi):
+                     run_listener_retry, run_no_hwmon, run_unprivileged,
+                     run_multi):
             try:
                 step(tmp)
             except Exception as e:  # report, then go on to the summary
@@ -1785,7 +1838,7 @@ def main():
         if failed:
             for name in ("daemon.out", "daemon6.out", "daemon7.out",
                          "daemon_reload.out", "daemon_retry.out",
-                         "u/daemon.out", "daemon_multi.out",
+                         "daemon_nohwmon.out", "u/daemon.out", "daemon_multi.out",
                          "daemon_multi2.out"):
                 p = os.path.join(tmp, name)
                 if os.path.exists(p):
