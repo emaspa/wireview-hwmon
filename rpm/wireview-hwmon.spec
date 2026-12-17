@@ -2,7 +2,7 @@
 
 Name:           wireview-hwmon
 # Must match the top-level VERSION file ("make check-version").
-Version:        2.0.0
+Version:        2.0.1
 Release:        1%{?dist}
 Summary:        WireView Pro II and WireView II hwmon daemon, CLI and DKMS kernel module
 
@@ -149,6 +149,12 @@ dkms status -m %{name} -v %{version} -k "$(uname -r)" 2>/dev/null | grep -q ': i
 dkms remove -m %{name} -v %{version} --all --rpm_safe_upgrade 2>/dev/null || true
 
 %changelog
+* Thu Dec 17 2026 Emanuele Sparvoli <sparvoli@gmail.com> - 2.0.1-1
+- The WireView II Phanteks Edition has no fan, so it reports no fan duty: pwm1
+  reads as no data, and /sensors, /metrics and wireviewctl --serial leave the
+  duty out. 2.0.0 passed on whatever duty the device sent. The WireView II
+  keeps its fan duty.
+
 * Thu Dec 17 2026 Emanuele Sparvoli <sparvoli@gmail.com> - 2.0.0-1
 - wireviewctl --serial reads a WireView itself, with neither the kernel module
   nor wireviewd: devices, info, build and sensors. It is for immutable

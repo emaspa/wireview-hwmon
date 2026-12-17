@@ -1,3 +1,21 @@
+wireview-hwmon (2.0.1~26.04.1) resolute; urgency=medium
+
+  * The WireView II Phanteks Edition has no fan, so it reports no fan duty:
+    pwm1 reads as no data, and /sensors, /metrics and wireviewctl --serial
+    leave the duty out. 2.0.0 passed on whatever duty the device sent. The
+    WireView II keeps its fan duty.
+
+ -- Emanuele Sparvoli <sparvoli@gmail.com>  Thu, 17 Dec 2026 07:08:38 +0000
+
+wireview-hwmon (2.0.1~24.04.1) noble; urgency=medium
+
+  * The WireView II Phanteks Edition has no fan, so it reports no fan duty:
+    pwm1 reads as no data, and /sensors, /metrics and wireviewctl --serial
+    leave the duty out. 2.0.0 passed on whatever duty the device sent. The
+    WireView II keeps its fan duty.
+
+ -- Emanuele Sparvoli <sparvoli@gmail.com>  Thu, 17 Dec 2026 07:08:38 +0000
+
 wireview-hwmon (2.0.0~26.04.1) resolute; urgency=medium
 
   * wireviewctl --serial reads a WireView itself, with neither the kernel
