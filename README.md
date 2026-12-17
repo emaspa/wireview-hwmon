@@ -108,7 +108,7 @@ CLI alone. The package is marked unfree because it bundles Thermal Grizzly's
 firmware image. The flake allows it on its own, so no `allowUnfree` setting is
 needed.
 
-> **Immutable / atomic distros** (Bazzite, Silverblue, Kinoite) are not supported for the kernel module - DKMS doesn't fit rpm-ostree. On those, run the [WireView GUI Flatpak](https://github.com/emaspa/wireview-linux) in direct-serial mode, which doesn't need this module. The Flatpak has no WireView Mini; for that, use the wireview-linux tarball.
+> **Immutable / atomic distros** (Bazzite, Silverblue, Kinoite) are not supported for the kernel module - DKMS doesn't fit rpm-ostree. On those, run the [WireView GUI Flatpak](https://github.com/emaspa/wireview-linux) in direct-serial mode, which doesn't need this module. The Flatpak has no WireView Mini; for that, use the wireview-linux tarball. For the readings outside the GUI (scripts, an overlay such as MangoHud), `wireviewctl --serial` reads the device itself, with neither module nor daemon: see [Without the module or the daemon](#without-the-module-or-the-daemon---serial).
 
 ### Firmware image
 
@@ -435,7 +435,8 @@ whose alarm is set gets `ALARM` at the end of its line.
 `wireviewctl` lets you query sensor data and send device commands from the terminal or scripts.
 
 ```
-Usage: wireviewctl [--device DEV] [--host H[:port] [--secret-file FILE]] <command> [args]
+Usage: wireviewctl [--device DEV] [--host H[:port] [--secret-file FILE]]
+                   [--serial[=PORT]] <command> [args]
 
 Global options:
   --device DEV      The device to address when several are attached: its
@@ -452,13 +453,19 @@ Global options:
   --secret-file FILE  Shared secret for signed writes: the passphrase, or a
                     file with a secret= line (like /etc/wireview/config).
                     Without it, $WIREVIEW_SECRET is used.
+  --serial[=PORT]   Read the device over its serial port, with no daemon
+                    or module: devices, info, build and sensors. Every
+                    WireView on USB, or the one at PORT
+                    (/dev/ttyACM0, /dev/serial/by-id/...). The port must
+                    be free: not held by wireviewd or the WireView app.
 
-Commands (require wireviewd running):
+Commands (require wireviewd running, or --serial where noted):
   devices           List the devices wireviewd drives: index (the hwmon device
                     wireview, wireview1, ...), state, USB serial, UID, edition,
                     firmware, serial port, USB port and hwmon directory
+                    (--serial: the devices on USB, indexed by port)
   info              Show device firmware, UID, build, product and edition
-                    (every device, or the --device one)
+                    (every device, or the --device one; also --serial)
   clear-faults [STATUS_MASK [LOG_MASK]]
                     Clear faults. Masks are hex bits to clear (default FFFF,
                     i.e. all active faults and the whole fault log)
@@ -466,7 +473,7 @@ Commands (require wireviewd running):
   write-config FILE Write device config (hex from file)
   screen CMD        Change display (main|simple|current|temp|status|same|pause|resume)
   nvm CMD           NVM operation (load|store|reset|load-cal|store-cal|load-cal-factory|store-cal-factory)
-  build             Show firmware build string
+  build             Show firmware build string (also --serial)
   bootloader        Enter DFU bootloader mode
   flash [FILE] [-y] [--force]
                     Flash firmware (.hex or .bin) via DFU (needs dfu-util;
@@ -478,10 +485,20 @@ Commands (require wireviewd running):
                     a build before 2026-09-02; --force overrides that.
                     -y only skips the confirmation prompt.
 
-Commands (require wireview_hwmon module):
-  sensors [--json]  Show all sensor readings from hwmon sysfs, for every
+Commands (require wireview_hwmon module, --serial or --host):
+  sensors [--json | --format FMT] [--watch MS] [--output FILE]
+                    Show all sensor readings from hwmon sysfs, for every
                     device (or the --device one); --json prints the same
-                    schema as the daemon's GET /sensors
+                    schema as the daemon's GET /sensors.
+                    --format prints one line per device from FMT, where
+                    {name} is a reading: a name sensors prints, in V, A,
+                    W, degC or J instead of mV, mA, uW, m-degC or uJ
+                    ({total_power_w}, {pin1_current_a}), or energy_wh,
+                    max_pin_current_a; {name:N} gives N decimals.
+                    --watch reads again every MS ms until stopped (with
+                    --serial the port stays open). --output writes to
+                    FILE instead, replacing it whole each time and
+                    leaving it empty while there is no reading.
 
 Monitor:
   top [--host H[:port][,H2...]]... [--interval MS]
@@ -814,6 +831,111 @@ addresses as `[addr]:port`). That daemon needs its
 
 A non-2xx reply prints the HTTP status and the daemon's error, and the command
 exits 1.
+
+### Without the module or the daemon (`--serial`)
+
+With `--serial` before the command, `wireviewctl` reads the device over its
+USB serial port itself, as the GUI's direct-serial mode does, so it needs
+neither the kernel module nor `wireviewd`. This is the way to get the readings
+on an immutable distribution (Bazzite, Silverblue, Kinoite), where the module
+cannot be installed.
+
+```bash
+wireviewctl --serial sensors              # every WireView on USB
+wireviewctl --serial devices              # index, USB serial, UID, port
+wireviewctl --serial --device 4E46 sensors --json
+wireviewctl --serial=/dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_20A036A64E46-if00 info
+```
+
+- Only reads: `devices`, `info`, `build` and `sensors`. Commands that change
+  the device need `wireviewd`.
+- `--serial` alone uses every WireView it finds (USB `0483:5740`), indexed by
+  serial port (`ttyACM0` first); `--device` picks one by that index, UID or
+  USB serial, or the last digits of either. `--serial=PORT` uses that port
+  only; a `/dev/serial/by-id/` path keeps naming the same unit across
+  replugs.
+- The readings are the ones the module would publish, fault bits debounced
+  the same way. There is no `energy_uj`: energy is counted by the daemon.
+- The port must be free. `wireviewd` and the GUI take it for themselves, so
+  `--serial` reports a port in use, and the GUI cannot open a port that
+  `wireviewctl --serial` holds. Where `wireviewd` runs, leave out `--serial`.
+- It needs read and write access to the port, the same as the GUI's
+  direct-serial mode: where the GUI reads the device, so does
+  `wireviewctl --serial`. Otherwise install the udev rules or join the serial
+  group (see [Device access](#device-access-udev)). On Bazzite and
+  Silverblue that group, `dialout`, is not in `/etc/group` until copied
+  there: `grep -E '^dialout:' /usr/lib/group | sudo tee -a /etc/group`, then
+  `sudo usermod -aG dialout $USER` and log in again.
+
+On an immutable distribution, build `wireviewctl` in a Fedora toolbox or
+distrobox (it needs only a C compiler) and copy it to `~/.local/bin`, where
+the host runs it:
+
+```bash
+toolbox create && toolbox enter
+sudo dnf install -y gcc make git
+git clone https://github.com/emaspa/wireview-hwmon.git && cd wireview-hwmon
+make wireviewctl && install -D wireviewctl ~/.local/bin/wireviewctl
+exit
+```
+
+### One line for an overlay (`--format`, `--watch`)
+
+`sensors --format FMT` prints one line per device, with `{name}` replaced by a
+reading. The names are the ones `sensors` prints, with the unit in the
+suffix changed to V, A, W, °C or J (`total_power_uw` becomes
+`{total_power_w}`, `pin1_current_ma` becomes `{pin1_current_a}`), plus
+`{energy_wh}` and `{max_pin_current_a}`, the highest of the six pin currents.
+`{name:N}` sets N decimals (0-6); `{{` and `}}` print braces. A reading the
+device does not report (a disconnected temperature sensor) prints as `-`.
+
+```bash
+$ wireviewctl sensors --format '{total_power_w:0} W  max {max_pin_current_a} A'
+389 W  max 5.56 A
+```
+
+`--watch MS` reads again every MS milliseconds until stopped. With `--serial`
+the port stays open in between, and a device that stops answering is looked
+for again. `--output FILE` writes each reading to FILE instead of stdout,
+replacing the file whole (a reader never sees half of it), and leaves it
+empty while there is no reading and after `wireviewctl` exits. `--format`,
+`--watch` and `--output` work the same with the module and with `--host`.
+
+**MangoHud.** MangoHud's `exec=` runs a command each time it updates and shows
+the last line of its output, but it reads that output only 50 ms after
+starting the command. So run the reader in the background and have MangoHud
+show its file. In a Steam game MangoHud's command runs in the game's
+container, which shares `/dev/shm` and `/tmp` with the host but not
+`$XDG_RUNTIME_DIR`:
+
+```ini
+# ~/.config/systemd/user/wireview-overlay.service
+[Unit]
+Description=WireView readings for MangoHud
+
+[Service]
+ExecStart=%h/.local/bin/wireviewctl --serial sensors --format "{total_power_w:0} W {max_pin_current_a} A" --watch 500 --output /dev/shm/wireview-%u
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now wireview-overlay
+```
+
+```ini
+# ~/.config/MangoHud/MangoHud.conf
+custom_text=12V-2x6
+exec=cat /dev/shm/wireview-$USER
+```
+
+Where the module and daemon are installed, drop `--serial` from the command.
+`exec=` needs MangoHud's default layout (`legacy_layout=0`). The service holds
+the port, so stop it (`systemctl --user stop wireview-overlay`) before opening
+the GUI in direct-serial mode.
 
 ## Daemon socket
 

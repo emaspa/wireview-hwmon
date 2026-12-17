@@ -864,7 +864,7 @@ static void test_remote_absent_fields(void)
 	CHECK_EQ_INT(s.have_in, 0x3F);
 	CHECK_EQ_INT(s.have_curr, 0x7F);
 	CHECK_EQ_INT(s.have_power, 0x7F);
-	CAPTURE(out, print_sensors_plain(&s));
+	CAPTURE(out, print_sensors_plain(stdout, &s));
 	CHECK(strstr(out, "pin6_voltage_mv: 12030\n") != NULL);
 	CHECK(strstr(out, "avg_voltage_mv") == NULL);
 	CHECK(strstr(out, "vdd_mv") == NULL);
@@ -884,7 +884,7 @@ static void test_remote_absent_fields(void)
 	CHECK(!s.have_fault_status && !s.have_fault_log && !s.have_energy);
 	CHECK_EQ_INT(s.fan, -1);
 	CHECK_EQ_INT(s.psu_cap_w, -1);
-	CAPTURE(out, print_sensors_plain(&s));
+	CAPTURE(out, print_sensors_plain(stdout, &s));
 	CHECK_EQ_STR(out, "");
 	CAPTURE(out, draw_panel(&s));
 	CHECK(strstr(out, "-- W") != NULL);
@@ -907,7 +907,7 @@ static void test_remote_absent_fields(void)
 	CHECK_EQ_INT(s.have_power, 0x7);	/* total, pins 1-2 */
 	CHECK_EQ_INT(s.have_temp, 0x2);
 	CHECK(!s.have_fault_status && s.have_fault_log);
-	CAPTURE(out, print_sensors_plain(&s));
+	CAPTURE(out, print_sensors_plain(stdout, &s));
 	CHECK(strstr(out, "pin3_voltage_mv: 12200\n") != NULL);
 	CHECK(strstr(out, "pin4_voltage_mv") == NULL);
 	CHECK(strstr(out, "pin3_current_ma") == NULL);
@@ -2532,6 +2532,126 @@ static void test_local_multi(void)
 	setenv("WIREVIEW_HWMON_PATH", g_hwmon, 1);
 }
 
+/* sensors --format: fields, decimals, braces, absent values, bad fields;
+ * and snap_from_frame(), the module's view of a raw frame. */
+static void test_format(void)
+{
+	struct wv_port port;
+	struct wv_frame f;
+	struct wv_snap s;
+	char out[256];
+	const char *bad = NULL;
+
+	memset(&port, 0, sizeof(port));
+	port.vendor = WV_VENDOR_TG;
+	port.product = WV_PRODUCT_NOCTUA;
+	port.fw = 5;
+	snprintf(port.uid_hex, sizeof(port.uid_hex), "%s", "610069000B50464E45363720");
+	memset(&f, 0, sizeof(f));
+	for (int i = 0; i < 6; i++) {
+		f.pins[i].voltage = 12000;
+		f.pins[i].current = 1000 + 100 * i;	/* pin 6: 1.5 A */
+	}
+	f.ts[0] = 355;		/* 35.5 C */
+	f.ts[1] = 400;
+	f.ts[2] = 2001;		/* absent */
+	f.ts[3] = -401;		/* absent */
+	f.avg_voltage = 12000;
+	f.vdd = 3300;
+	f.total_current = 7500;
+	f.fan_duty = 42;
+	f.hpwr_cap = 2;		/* 300 W */
+	snap_from_frame(&port, &f, 0x0004, 0x0001, &s);
+
+	CHECK_EQ_INT(s.power_uw[0], 12000LL * 7500);
+	CHECK_EQ_INT(s.power_uw[6], 12000LL * 1500);
+	CHECK_EQ_INT(s.temp_mc[0], 35500);
+	CHECK_EQ_INT(s.have_temp, 0x3);
+	CHECK_EQ_INT(s.psu_cap_w, 300);
+	CHECK_EQ_STR(s.name, "WireView Pro II Noctua Edition");
+	CHECK_EQ_STR(s.hwrev, "EF06");
+	CHECK_EQ_INT(s.alarm[10], 1);		/* curr7: over-current (bit 2) */
+	CHECK_EQ_INT(s.alarm[4], 0);		/* curr1: bits 3 and 5 only */
+	CHECK_EQ_INT(s.alarm[0], 0);
+
+	CHECK_EQ_INT(format_snap("{total_power_w:0} W, {max_pin_current_a} A max", &s,
+				 out, sizeof(out), &bad), 0);
+	CHECK_EQ_STR(out, "90 W, 1.50 A max");
+	CHECK_EQ_INT(format_snap("{total_power_w} {pin6_power_w:2} {avg_voltage_v:1}",
+				 &s, out, sizeof(out), &bad), 0);
+	CHECK_EQ_STR(out, "90.0 18.00 12.0");
+	CHECK_EQ_INT(format_snap("{temp_onboard_in_c}C/{temp_external1_c}/{energy_wh}",
+				 &s, out, sizeof(out), &bad), 0);
+	CHECK_EQ_STR(out, "35.5C/-/-");
+	CHECK_EQ_INT(format_snap("{{{fan_duty}}}% {fault_status} {psu_cap_w}", &s,
+				 out, sizeof(out), &bad), 0);
+	CHECK_EQ_STR(out, "{42}% 4 300");
+	CHECK_EQ_INT(format_snap("", &s, out, sizeof(out), &bad), 0);
+	CHECK_EQ_STR(out, "");
+
+	/* Energy from the module or a remote daemon. */
+	s.energy_uj = 7200000000LL;		/* 2 Wh */
+	s.have_energy = 1;
+	CHECK_EQ_INT(format_snap("{energy_wh} {energy_j}", &s, out, sizeof(out), &bad), 0);
+	CHECK_EQ_STR(out, "2.00 7200");
+
+	/* Truncated, never overrun. */
+	CHECK_EQ_INT(format_snap("abcdefgh {total_power_w}", &s, out, 8, &bad), 0);
+	CHECK_EQ_STR(out, "abcdefg");
+
+	static const char *const bad_fmts[] = {
+		"{nope}", "{total_power_w", "{total_power_w:7}", "{total_power_w:}",
+		"{total_power_w:12}", "{}", "x {TOTAL_POWER_W}",
+	};
+	for (size_t i = 0; i < sizeof(bad_fmts) / sizeof(bad_fmts[0]); i++) {
+		bad = NULL;
+		CHECK_EQ_INT(format_snap(bad_fmts[i], &s, out, sizeof(out), &bad), -1);
+		CHECK(bad != NULL && *bad == '{');
+		int rc;
+		QUIET(rc = format_check(bad_fmts[i]));
+		CHECK_EQ_INT(rc, 1);
+	}
+	CHECK_EQ_INT(format_check("{total_power_w:0} W"), 0);
+}
+
+/* write_atomic() replaces the file whole and leaves no temp file. */
+static void test_write_atomic(void)
+{
+	char path[PATH_MAX], buf[64];
+	FILE *fp;
+	size_t n;
+
+	snprintf(path, sizeof(path), "%s/atomic", g_tmpdir);
+	CHECK_EQ_INT(write_atomic(path, "first\n", 6), 0);
+	CHECK_EQ_INT(write_atomic(path, "2\n", 2), 0);
+	fp = fopen(path, "r");
+	CHECK(fp != NULL);
+	if (fp) {
+		n = fread(buf, 1, sizeof(buf) - 1, fp);
+		buf[n] = '\0';
+		fclose(fp);
+		CHECK_EQ_STR(buf, "2\n");
+	}
+	struct stat st;
+	CHECK_EQ_INT(stat(path, &st), 0);
+	CHECK_EQ_INT(st.st_mode & 0777, 0644);
+	CHECK_EQ_INT(write_atomic(path, "", 0), 0);
+	CHECK_EQ_INT(stat(path, &st), 0);
+	CHECK_EQ_INT(st.st_size, 0);
+
+	DIR *d = opendir(g_tmpdir);
+	struct dirent *e;
+	int left = 0;
+	while (d && (e = readdir(d)))
+		left += strncmp(e->d_name, "atomic.", 7) == 0;
+	if (d)
+		closedir(d);
+	CHECK_EQ_INT(left, 0);
+
+	snprintf(path, sizeof(path), "%s/no-such-dir/atomic", g_tmpdir);
+	CHECK_EQ_INT(write_atomic(path, "x", 1), -1);
+}
+
 int main(void)
 {
 	if (!mkdtemp(g_tmpdir)) {
@@ -2552,6 +2672,8 @@ int main(void)
 	test_device_list();
 	test_local_multi();
 	test_sensors_output();
+	test_format();
+	test_write_atomic();
 	test_parse_device_info();
 	test_device_edition();
 	test_parse_build_time();

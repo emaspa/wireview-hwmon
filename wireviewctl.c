@@ -2,7 +2,8 @@
  * wireviewctl - CLI tool for the WireView Pro II daemon
  *
  * Connects to the wireviewd Unix socket to send commands,
- * or reads hwmon sysfs attributes for sensor data.
+ * or reads hwmon sysfs attributes for sensor data, or (--serial)
+ * reads the device over its serial port with no daemon or module.
  *
  * Usage: wireviewctl <command> [args]
  *
@@ -28,6 +29,7 @@
 #include <sys/random.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <strings.h>
 #include <grp.h>
 #include <linux/limits.h>
@@ -82,6 +84,11 @@ static const char *g_device;
 static int     g_sel_set;
 static uint8_t g_sel_uid[12];
 static char    g_remote_uid[25];
+
+/* --serial: read the device over its serial port, with no daemon or
+ * module (see "Direct serial" below); --serial=PORT names the port. */
+static int         g_serial;
+static const char *g_serial_port;
 
 /* Remote (--host) implementations, defined with the HTTP client below. */
 static int http_command(const char *json);
@@ -608,6 +615,26 @@ static int for_each_device(int (*one)(void))
 	return rc;
 }
 
+/* What "info" prints for one device. */
+static void print_devinfo(const struct wv_devinfo *di, int have_build)
+{
+	printf("firmware: %u\n", di->fw);
+	printf("config_version: %u\n", di->cfg_ver);
+
+	printf("uid: ");
+	for (int i = 0; i < 12; i++)
+		printf("%02x", di->uid[i]);
+	printf("\n");
+
+	if (have_build)
+		printf("build: %s\n", di->build);
+
+	const char *ed = edition_name(di->vendor, di->product);
+	printf("product: %02X%02X%s\n", di->vendor, di->product,
+	       di->product_reported ? "" : " (assumed: this wireviewd does not report it)");
+	printf("edition: %s\n", ed ? ed : "unknown");
+}
+
 static int info_one(void)
 {
 	uint8_t *data = NULL;
@@ -623,29 +650,18 @@ static int info_one(void)
 		return 1;
 	}
 	free(data);
-
-	printf("firmware: %u\n", di.fw);
-	printf("config_version: %u\n", di.cfg_ver);
-
-	printf("uid: ");
-	for (int i = 0; i < 12; i++)
-		printf("%02x", di.uid[i]);
-	printf("\n");
-
-	if (len > 14)
-		printf("build: %s\n", di.build);
-
-	const char *ed = edition_name(di.vendor, di.product);
-	printf("product: %02X%02X%s\n", di.vendor, di.product,
-	       di.product_reported ? "" : " (assumed: this wireviewd does not report it)");
-	printf("edition: %s\n", ed ? ed : "unknown");
+	print_devinfo(&di, len > 14);
 	return 0;
 }
+
+static int ser_cmd_info(int build_only);
 
 static int cmd_info(void)
 {
 	if (g_host)
 		return remote_info(0);
+	if (g_serial)
+		return ser_cmd_info(0);
 	return for_each_device(info_one);
 }
 
@@ -927,6 +943,8 @@ static int cmd_build(void)
 {
 	if (g_host)
 		return remote_info(1);
+	if (g_serial)
+		return ser_cmd_info(1);
 	return for_each_device(build_one);
 }
 
@@ -2909,8 +2927,12 @@ static int require_target(const char *op)
 	return 1;
 }
 
+static int ser_cmd_devices(void);
+
 static int cmd_devices(void)
 {
+	if (g_serial)
+		return ser_cmd_devices();
 	if (g_host) {
 		static char body[65536];
 		static struct wv_snap all[WV_MAXDEV];
@@ -2955,37 +2977,815 @@ static int cmd_devices(void)
 	return 0;
 }
 
+/* ---------- Direct serial (--serial): no daemon, no module ---------- */
+
+/*
+ * --serial reads the device over its USB serial port, as wireviewd and the
+ * WireView app do, for systems that run neither the module nor the daemon
+ * (an immutable distribution, say). It only reads: devices, info, build
+ * and sensors. The port must be free, since wireviewd and the app take it
+ * for themselves (TIOCEXCL), and so does wireviewctl while it runs.
+ */
+
+/* Overridable (-D) so the e2e test can serve fake ports from a fake tree. */
+#ifndef SYS_CLASS_TTY
+#define SYS_CLASS_TTY "/sys/class/tty"
+#endif
+#ifndef DEV_DIR
+#define DEV_DIR "/dev"
+#endif
+#define WIREVIEW_USB_VID "0483"
+#define WIREVIEW_USB_PID "5740"
+
+/* Firmware command bytes (as in wireviewd). */
+#define CMD_READ_VENDOR_DATA   0x01
+#define CMD_READ_UID           0x02
+#define CMD_READ_SENSOR_VALUES 0x04
+#define CMD_READ_CONFIG        0x05
+#define CMD_READ_BUILD_INFO    0x0D
+
+/* The firmware's SensorStruct (Pack=4, little-endian), as in wireviewd. */
+struct __attribute__((packed)) wv_frame_pin {
+	int16_t  voltage;	/* mV */
+	uint16_t _pad;
+	uint32_t current;	/* mA */
+	uint32_t power;		/* mW */
+};
+
+struct __attribute__((packed)) wv_frame {
+	int16_t  ts[4];		/* 0.1 degC */
+	uint16_t vdd;		/* mV */
+	uint8_t  fan_duty;	/* % */
+	uint8_t  _pad1;
+	struct wv_frame_pin pins[6];
+	uint32_t total_power;	/* mW */
+	uint32_t total_current;	/* mA */
+	uint16_t avg_voltage;	/* mV */
+	uint8_t  hpwr_cap;
+	uint8_t  _pad2;
+	uint16_t fault_status;
+	uint16_t fault_log;
+};
+
+_Static_assert(sizeof(struct wv_frame) == 100, "SensorStruct size mismatch");
+
+/* One serial port --serial uses. */
+struct wv_port {
+	char     tty[PATH_MAX];
+	char     usb_serial[32];	/* "" if unknown */
+	char     usb_path[32];	/* USB port, "3-4"; "" if unknown */
+	int      index;		/* position in ttyACM order */
+	int      fd;		/* -1 while closed */
+	struct termios saved;	/* the port's settings before ser_open() */
+	uint8_t  vendor, product, fw, cfg_ver;
+	uint8_t  uid[12];
+	char     uid_hex[25];
+	char     build[33];
+	/* Fault debounce, as wireviewd: a bit counts once two frames in a
+	 * row carry it. */
+	int      have_prev;
+	uint16_t prev_status, prev_log;
+};
+
+#define WV_MAXPORT 8
+
+static struct wv_port g_ports[WV_MAXPORT];
+static int g_nports;
+
+#define SER_UNSUPPORTED (-2)	/* a WireView II: known, not supported */
+
+/* The USB device behind SYS_CLASS_TTY/name: walk up its sysfs path to
+ * the first directory with idVendor, whose name is the USB port path
+ * ("3-4"). 0, or -1 if the tty is not on USB. */
+static int ser_usb_ident(const char *name, char vid[16], char pid[16],
+			 struct wv_port *port)
+{
+	char link[PATH_MAX], p[PATH_MAX];
+
+	snprintf(link, sizeof(link), "%s/%s", SYS_CLASS_TTY, name);
+	if (!realpath(link, p))
+		return -1;
+	while (*p && strcmp(p, "/") != 0) {
+		if (read_sysfs_str(p, "idVendor", vid, 16) == 0) {
+			if (read_sysfs_str(p, "idProduct", pid, 16) < 0)
+				return -1;
+			const char *base = strrchr(p, '/');
+
+			read_sysfs_str(p, "serial", port->usb_serial,
+				       sizeof(port->usb_serial));
+			snprintf(port->usb_path, sizeof(port->usb_path), "%s",
+				 base ? base + 1 : p);
+			return 0;
+		}
+		char *slash = strrchr(p, '/');
+		if (!slash || slash == p)
+			break;
+		*slash = '\0';
+	}
+	return -1;
+}
+
+/* Every WireView serial port (USB WIREVIEW_USB_VID:PID ttyACM), by ttyACM
+ * number. Returns how many, at most max. */
+static int ser_scan(struct wv_port *out, int max)
+{
+	DIR *d = opendir(SYS_CLASS_TTY);
+	struct dirent *ent;
+	long order[WV_MAXPORT];
+	int n = 0;
+
+	if (!d)
+		return 0;
+	if (max > WV_MAXPORT)
+		max = WV_MAXPORT;
+	while ((ent = readdir(d)) != NULL && n < max) {
+		char vid[16], pid[16];
+		struct wv_port *p = &out[n];
+
+		if (strncmp(ent->d_name, "ttyACM", 6) != 0)
+			continue;
+		memset(p, 0, sizeof(*p));
+		if (ser_usb_ident(ent->d_name, vid, pid, p) < 0 ||
+		    strcasecmp(vid, WIREVIEW_USB_VID) != 0 ||
+		    strcasecmp(pid, WIREVIEW_USB_PID) != 0)
+			continue;
+		snprintf(p->tty, sizeof(p->tty), "%s/%s", DEV_DIR, ent->d_name);
+		p->fd = -1;
+		order[n++] = strtol(ent->d_name + 6, NULL, 10);
+	}
+	closedir(d);
+	for (int i = 1; i < n; i++)
+		for (int j = i; j > 0 && order[j] < order[j - 1]; j--) {
+			struct wv_port t = out[j];
+			long o = order[j];
+
+			out[j] = out[j - 1];
+			order[j] = order[j - 1];
+			out[j - 1] = t;
+			order[j - 1] = o;
+		}
+	for (int i = 0; i < n; i++)
+		out[i].index = i;
+	return n;
+}
+
+/* Close p, giving the tty back its settings: they belong to the tty, not
+ * to this fd, and a wireviewd that handed the port over (as for the
+ * WireView app) reads it with its own. */
+static void ser_close(struct wv_port *p)
+{
+	if (p->fd < 0)
+		return;
+	tcsetattr(p->fd, TCSANOW, &p->saved);
+	ioctl(p->fd, TIOCNXCL);
+	close(p->fd);
+	p->fd = -1;
+}
+
+/* Open p->tty raw at 115200 8N1, non-blocking, for this process alone
+ * (TIOCEXCL). VMIN=1 makes a read with nothing to read fail with EAGAIN;
+ * with VMIN=0 it would return 0, which looks like a hangup. 0, or -1
+ * with errno set. */
+static int ser_open(struct wv_port *p)
+{
+	struct termios tio;
+	int fd = open(p->tty, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return -1;
+	/* Root opens a port another process holds exclusively (wireviewd,
+	 * the app) despite TIOCEXCL; leave it alone as everyone else must. */
+	int excl = 0;
+	if (ioctl(fd, TIOCGEXCL, &excl) == 0 && excl) {
+		close(fd);
+		errno = EBUSY;
+		return -1;
+	}
+	if (tcgetattr(fd, &tio) < 0) {
+		int e = errno;
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	p->saved = tio;
+	cfmakeraw(&tio);
+	cfsetispeed(&tio, B115200);
+	cfsetospeed(&tio, B115200);
+	tio.c_cflag = (tio.c_cflag & ~(CSIZE | PARENB | CSTOPB)) | CS8 | CLOCAL | CREAD;
+	tio.c_cc[VMIN] = 1;
+	tio.c_cc[VTIME] = 0;
+	if (tcsetattr(fd, TCSANOW, &tio) < 0) {
+		int e = errno;
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	ioctl(fd, TIOCEXCL);
+	tcflush(fd, TCIOFLUSH);
+	p->fd = fd;
+	p->have_prev = 0;
+	return 0;
+}
+
+static long ms_since(const struct timespec *t0)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (now.tv_sec - t0->tv_sec) * 1000 + (now.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
+/* Read exactly n bytes within timeout_ms. 0, or -1 (timeout, EOF, error). */
+static int ser_read(int fd, void *buf, size_t n, int timeout_ms)
+{
+	struct timespec t0;
+	size_t off = 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (off < n) {
+		ssize_t r = read(fd, (uint8_t *)buf + off, n - off);
+
+		if (r > 0) {
+			off += (size_t)r;
+			continue;
+		}
+		if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+			return -1;
+		long left = timeout_ms - ms_since(&t0);
+		if (left <= 0)
+			return -1;
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		if (poll(&pfd, 1, (int)left) == 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* One command byte out, n reply bytes in. The protocol has no framing, so
+ * whatever is still in the line (the welcome text the device sends when
+ * the port opens, the tail of an earlier reply) is dropped first. */
+static int ser_cmd(struct wv_port *p, uint8_t cmd, void *buf, size_t n)
+{
+	tcflush(p->fd, TCIFLUSH);
+	if (write(p->fd, &cmd, 1) != 1)
+		return -1;
+	return ser_read(p->fd, buf, n, 1000);
+}
+
+static int ser_identify_once(struct wv_port *p)
+{
+	uint8_t b[96];
+
+	if (ser_cmd(p, CMD_READ_VENDOR_DATA, b, 3) < 0)
+		return -1;
+	p->vendor = b[0];
+	p->product = b[1];
+	p->fw = b[2];
+	if (!edition_name(b[0], b[1]))
+		return b[0] == WV_VENDOR_TG && (b[1] == 0x07 || b[1] == 0x08) ?
+		       SER_UNSUPPORTED : -1;
+	if (ser_cmd(p, CMD_READ_UID, p->uid, 12) < 0)
+		return -1;
+	for (int i = 0; i < 12; i++)
+		snprintf(p->uid_hex + i * 2, 3, "%02X", p->uid[i]);
+
+	/* BuildStruct: VendorData(3) + ProductName(32) + BuildInfo(32) + len(1) */
+	p->build[0] = '\0';
+	if (ser_cmd(p, CMD_READ_BUILD_INFO, b, 68) == 0) {
+		memcpy(p->build, b + 35, 32);
+		p->build[32] = '\0';
+	}
+
+	/* The config version is byte 2 of the config, whose size it sets.
+	 * Read all of it, so no tail of it can land in the next reply. */
+	p->cfg_ver = 0;
+	if (ser_cmd(p, CMD_READ_CONFIG, b, 4) == 0) {
+		size_t size = b[2] == 0 ? 72 : b[2] == 1 ? 74 : 96;
+
+		p->cfg_ver = b[2];
+		ser_read(p->fd, b + 4, size - 4, 1000);
+	}
+	return 0;
+}
+
+/* Ask p what it is. 0 for a supported device, SER_UNSUPPORTED for a
+ * WireView II, -1 if it did not answer as a WireView. */
+static int ser_identify(struct wv_port *p)
+{
+	int rc = ser_identify_once(p);
+
+	if (rc == -1) {
+		/* A port just opened can still deliver its welcome text,
+		 * or a previous owner's traffic: once more on a quiet line. */
+		usleep(300000);
+		rc = ser_identify_once(p);
+	}
+	return rc;
+}
+
+/* The same plausibility check as wireviewd's frame_is_sane(). */
+static int ser_frame_sane(const struct wv_frame *f)
+{
+	if (f->fan_duty > 100 || f->_pad1 || f->_pad2 || f->vdd > 6000)
+		return 0;
+	for (int i = 0; i < 6; i++)
+		if (f->pins[i].voltage < -1000 || f->pins[i].voltage > 20000 ||
+		    f->pins[i].current > 60000u)
+			return 0;
+	return 1;
+}
+
+/* A sane sensor frame from p, trying up to three times. 0 or -1. */
+static int ser_frame(struct wv_port *p, struct wv_frame *f)
+{
+	for (int tries = 0; tries < 3; tries++) {
+		if (ser_cmd(p, CMD_READ_SENSOR_VALUES, f, sizeof(*f)) < 0)
+			return -1;
+		if (ser_frame_sane(f))
+			return 0;
+	}
+	return -1;
+}
+
+/* fault_status bits behind each of alarm_attrs[], as in wireview_hwmon. */
+static const uint16_t alarm_masks[WV_NALARM] = {
+	0x01, 0x01, 0x02, 0x02,				/* temps: chip, sensor */
+	0x28, 0x28, 0x28, 0x28, 0x28, 0x28,		/* pins: wire OCP, imbalance */
+	0x24,						/* total: OCP, imbalance */
+	0x10,						/* power: OPP */
+};
+
+/* A frame as wireview_hwmon would publish it, in sysfs units. */
+static void snap_from_frame(const struct wv_port *p, const struct wv_frame *f,
+			    uint16_t status, uint16_t log, struct wv_snap *s)
+{
+	static const int capw[] = { 600, 450, 300, 150 };
+	const char *ed = edition_name(p->vendor, p->product);
+
+	memset(s, 0, sizeof(*s));
+	snprintf(s->source, sizeof(s->source), "serial");
+	s->instance = p->index;
+	snprintf(s->name, sizeof(s->name), "%s", ed ? ed : WV_DEFAULT_NAME);
+	snprintf(s->hwrev, sizeof(s->hwrev), "%02X%02X", p->vendor, p->product);
+	snprintf(s->fw, sizeof(s->fw), "%u", p->fw);
+	snprintf(s->uid, sizeof(s->uid), "%s", p->uid_hex);
+	snprintf(s->build, sizeof(s->build), "%s", p->build);
+	s->ok = 1;
+
+	for (int i = 0; i < 6; i++) {
+		long long mv = f->pins[i].voltage, ma = f->pins[i].current;
+
+		s->in_mv[i] = mv;
+		s->curr_ma[i] = ma;
+		s->power_uw[i + 1] = mv * ma;
+		s->power_uw[0] += mv * ma;
+	}
+	s->in_mv[6] = f->avg_voltage;
+	s->in_mv[7] = f->vdd;
+	s->curr_ma[6] = f->total_current;
+	s->have_in = 0xFF;
+	s->have_curr = 0x7F;
+	s->have_power = 0x7F;
+	for (int i = 0; i < 4; i++) {
+		/* Disconnected sensors report out-of-range values. */
+		if (f->ts[i] >= -400 && f->ts[i] <= 2000) {
+			s->temp_mc[i] = f->ts[i] * 100LL;
+			s->have_temp |= 1u << i;
+		}
+	}
+	s->fan = f->fan_duty;
+	s->psu_cap_w = f->hpwr_cap < 4 ? capw[f->hpwr_cap] : -1;
+	s->fault_status = status;
+	s->fault_log = log;
+	s->have_fault_status = s->have_fault_log = 1;
+	for (int i = 0; i < WV_NALARM; i++)
+		s->alarm[i] = (status & alarm_masks[i]) != 0;
+}
+
+/* One reading of p into s. Fault bits are debounced across frames as
+ * wireviewd does, so the first reading of an open port takes two. */
+static int ser_sample(struct wv_port *p, struct wv_snap *s)
+{
+	struct wv_frame f;
+	uint16_t status, log;
+
+	if (!p->have_prev) {
+		if (ser_frame(p, &f) < 0)
+			return -1;
+		p->prev_status = f.fault_status;
+		p->prev_log = f.fault_log;
+		p->have_prev = 1;
+	}
+	if (ser_frame(p, &f) < 0)
+		return -1;
+	status = f.fault_status & p->prev_status;
+	log = f.fault_log & p->prev_log;
+	p->prev_status = f.fault_status;
+	p->prev_log = f.fault_log;
+	snap_from_frame(p, &f, status, log, s);
+	return 0;
+}
+
+/* Why p could not be opened, on stderr. */
+static void ser_open_error(const struct wv_port *p, int err)
+{
+	struct stat st;
+
+	if (err == EBUSY) {
+		fprintf(stderr, "wireviewctl: %s is in use (wireviewd or the WireView app "
+			"has it open).\nClose the app; where wireviewd runs, leave out "
+			"--serial.\n", p->tty);
+	} else if (err == EACCES || err == EPERM) {
+		struct group *g = stat(p->tty, &st) == 0 ? getgrgid(st.st_gid) : NULL;
+
+		fprintf(stderr, "wireviewctl: %s: permission denied.\n", p->tty);
+		if (g)
+			fprintf(stderr, "Join its group (sudo usermod -aG %s $USER) and log "
+				"in again.\n", g->gr_name);
+	} else if (err == ENOTTY || err == EINVAL) {
+		fprintf(stderr, "wireviewctl: %s is not a serial port\n", p->tty);
+	} else {
+		fprintf(stderr, "wireviewctl: %s: %s\n", p->tty, strerror(err));
+	}
+}
+
+static void ser_close_all(void)
+{
+	for (int i = 0; i < g_nports; i++)
+		ser_close(&g_ports[i]);
+	g_nports = 0;
+}
+
+/* The device list "devices" prints, from the open ports. */
+static int ser_list(struct wv_listdev *l, int max)
+{
+	int n = g_nports < max ? g_nports : max;
+
+	memset(l, 0, sizeof(*l) * (size_t)n);
+	for (int i = 0; i < n; i++) {
+		const struct wv_port *p = &g_ports[i];
+
+		memcpy(l[i].uid, p->uid, 12);
+		snprintf(l[i].uid_hex, sizeof(l[i].uid_hex), "%s", p->uid_hex);
+		l[i].index = p->index;
+		l[i].vendor = p->vendor;
+		l[i].product = p->product;
+		l[i].fw = p->fw;
+		l[i].cfg_ver = p->cfg_ver;
+		l[i].flags = i == 0;
+		snprintf(l[i].usb_serial, sizeof(l[i].usb_serial), "%s", p->usb_serial);
+		snprintf(l[i].tty, sizeof(l[i].tty), "%s", p->tty);
+		snprintf(l[i].usb_path, sizeof(l[i].usb_path), "%s", p->usb_path);
+		snprintf(l[i].build, sizeof(l[i].build), "%s", p->build);
+	}
+	return n;
+}
+
+/*
+ * Open and identify the ports --serial addresses: the --serial=PORT one,
+ * or every WireView on USB; with --device, only the one it names. Fills
+ * g_ports and returns how many, or -1 after printing why there is none
+ * (quiet: print nothing).
+ */
+static int ser_setup(int quiet)
+{
+	struct wv_port found[WV_MAXPORT];
+	int n, ok = 0;
+
+	ser_close_all();
+	if (g_serial_port) {
+		char real[PATH_MAX], vid[16], pid[16];
+
+		memset(&found[0], 0, sizeof(found[0]));
+		snprintf(found[0].tty, sizeof(found[0].tty), "%s", g_serial_port);
+		found[0].fd = -1;
+		if (realpath(g_serial_port, real)) {
+			const char *base = strrchr(real, '/');
+
+			base = base ? base + 1 : real;
+			if (strncmp(base, "ttyACM", 6) == 0)
+				ser_usb_ident(base, vid, pid, &found[0]);
+		}
+		n = 1;
+	} else {
+		n = ser_scan(found, WV_MAXPORT);
+		if (n == 0) {
+			if (!quiet)
+				fprintf(stderr, "wireviewctl: no WireView found on USB "
+					"(no %s:%s serial port)\n",
+					WIREVIEW_USB_VID, WIREVIEW_USB_PID);
+			return -1;
+		}
+	}
+
+	for (int i = 0; i < n; i++) {
+		struct wv_port *p = &found[i];
+		int rc;
+
+		if (ser_open(p) < 0) {
+			if (!quiet)
+				ser_open_error(p, errno);
+			continue;
+		}
+		rc = ser_identify(p);
+		if (rc < 0) {
+			if (!quiet && rc == SER_UNSUPPORTED)
+				fprintf(stderr, "wireviewctl: %s: a WireView II (%02X%02X), "
+					"which wireviewctl does not support yet\n",
+					p->tty, p->vendor, p->product);
+			else if (!quiet)
+				fprintf(stderr, "wireviewctl: %s did not answer as a "
+					"WireView Pro II\n", p->tty);
+			ser_close(p);
+			continue;
+		}
+		g_ports[ok++] = *p;
+	}
+	g_nports = ok;
+	if (ok == 0)
+		return -1;
+
+	if (g_device) {
+		struct wv_listdev l[WV_MAXPORT];
+		int m = match_device(g_device, l, ser_list(l, WV_MAXPORT));
+
+		if (m < 0) {
+			if (!quiet) {
+				fprintf(stderr, "wireviewctl: %s device '%s'. Devices:\n",
+					m == -2 ? "more than one" : "no", g_device);
+				print_device_list(stderr, l, g_nports);
+			}
+			ser_close_all();
+			return -1;
+		}
+		for (int i = 0; i < g_nports; i++)
+			if (i != m)
+				ser_close(&g_ports[i]);
+		g_ports[0] = g_ports[m];
+		g_nports = 1;
+	}
+	return g_nports;
+}
+
+static int ser_cmd_devices(void)
+{
+	struct wv_listdev l[WV_MAXPORT];
+
+	if (ser_setup(0) < 0)
+		return 1;
+	print_device_list(stdout, l, ser_list(l, WV_MAXPORT));
+	ser_close_all();
+	return 0;
+}
+
+/* info and build over --serial, every device or the --device one. */
+static int ser_cmd_info(int build_only)
+{
+	if (ser_setup(0) < 0)
+		return 1;
+	for (int i = 0; i < g_nports; i++) {
+		const struct wv_port *p = &g_ports[i];
+		struct wv_devinfo di;
+
+		if (g_nports > 1) {
+			const char *ed = edition_name(p->vendor, p->product);
+
+			printf("%sdevice: %d %s %s\n", i ? "\n" : "", p->index,
+			       p->uid_hex, ed ? ed : "unknown");
+		}
+		if (build_only) {
+			printf("build: %s\n", p->build[0] ? p->build : "(empty)");
+			continue;
+		}
+		memset(&di, 0, sizeof(di));
+		di.fw = p->fw;
+		di.cfg_ver = p->cfg_ver;
+		memcpy(di.uid, p->uid, 12);
+		snprintf(di.build, sizeof(di.build), "%s", p->build);
+		di.vendor = p->vendor;
+		di.product = p->product;
+		di.product_reported = 1;
+		print_devinfo(&di, 1);
+		printf("port: %s\n", p->tty);
+	}
+	ser_close_all();
+	return 0;
+}
+
+/* Every open port's reading, into snaps. Returns how many; a port that
+ * stops answering is closed (quiet: without a word). */
+static int ser_read_all(struct wv_snap *snaps, int quiet)
+{
+	int n = 0;
+
+	for (int i = 0; i < g_nports; i++) {
+		struct wv_port *p = &g_ports[i];
+
+		if (p->fd < 0)
+			continue;
+		if (ser_sample(p, &snaps[n]) < 0) {
+			if (!quiet)
+				fprintf(stderr, "wireviewctl: %s: no reading from the device\n",
+					p->tty);
+			ser_close(p);
+			continue;
+		}
+		if (g_nports > 1) {
+			size_t ul = strlen(p->uid_hex);
+
+			snprintf(snaps[n].source, sizeof(snaps[n].source), "serial %s",
+				 ul > 4 ? p->uid_hex + ul - 4 : p->uid_hex);
+		}
+		n++;
+	}
+	return n;
+}
+
+/* ---------- sensors --format ---------- */
+
+/*
+ * The fields --format offers: every name "sensors" prints, with its unit
+ * suffix in the base unit (_mv -> _v, _ma -> _a, _uw -> _w, _mc -> _c,
+ * _uj -> _j), plus energy_wh and max_pin_current_a. A field the device
+ * does not report prints as "-".
+ */
+struct fmt_field {
+	char   name[32];
+	double v;
+	int    have;
+	int    prec;	/* default decimals */
+};
+
+#define FMT_MAXFIELD 48
+
+static int fmt_add(struct fmt_field *f, int n, const char *label, const char *from,
+		   const char *to, double v, int have, int prec)
+{
+	size_t l = strlen(label), fl = strlen(from);
+
+	if (n >= FMT_MAXFIELD)
+		return n;
+	if (from[0] && l > fl && strcmp(label + l - fl, from) == 0)
+		snprintf(f[n].name, sizeof(f[n].name), "%.*s%s", (int)(l - fl), label, to);
+	else
+		snprintf(f[n].name, sizeof(f[n].name), "%s", label);
+	f[n].v = v;
+	f[n].have = have;
+	f[n].prec = prec;
+	return n + 1;
+}
+
+static int snap_fields(const struct wv_snap *s, struct fmt_field *f)
+{
+	int n = 0;
+	double maxpin = 0;
+
+	for (int i = 0; i < 8; i++)
+		n = fmt_add(f, n, in_labels[i], "_mv", "_v", s->in_mv[i] / 1000.0,
+			    !!(s->have_in & (1u << i)), 2);
+	for (int i = 0; i < 7; i++)
+		n = fmt_add(f, n, curr_labels[i], "_ma", "_a", s->curr_ma[i] / 1000.0,
+			    !!(s->have_curr & (1u << i)), 2);
+	for (int i = 0; i < 7; i++)
+		n = fmt_add(f, n, power_labels[i], "_uw", "_w", s->power_uw[i] / 1e6,
+			    !!(s->have_power & (1u << i)), 1);
+	for (int i = 0; i < 4; i++)
+		n = fmt_add(f, n, temp_labels[i], "_mc", "_c", s->temp_mc[i] / 1000.0,
+			    !!(s->have_temp & (1u << i)), 1);
+	n = fmt_add(f, n, "fan_duty", "", "", s->fan, s->fan >= 0, 0);
+	n = fmt_add(f, n, "fault_status", "", "", s->fault_status, s->have_fault_status, 0);
+	n = fmt_add(f, n, "fault_log", "", "", s->fault_log, s->have_fault_log, 0);
+	n = fmt_add(f, n, "psu_cap_w", "", "", s->psu_cap_w, s->psu_cap_w > 0, 0);
+	n = fmt_add(f, n, "energy_j", "", "", s->energy_uj / 1e6, s->have_energy, 0);
+	n = fmt_add(f, n, "energy_wh", "", "", s->energy_uj / 3.6e9, s->have_energy, 2);
+	for (int i = 0; i < 6; i++)
+		if (s->curr_ma[i] / 1000.0 > maxpin)
+			maxpin = s->curr_ma[i] / 1000.0;
+	n = fmt_add(f, n, "max_pin_current_a", "", "", maxpin,
+		    (s->have_curr & 0x3F) == 0x3F, 2);
+	return n;
+}
+
+/*
+ * Expand fmt for s into out: {name} is a field, {name:N} the same with N
+ * decimals (0-6), {{ and }} are literal braces. Returns 0, or -1 with
+ * *bad pointing at the offending text (an unknown field, a bad decimal
+ * count, an unclosed brace).
+ */
+static int format_snap(const char *fmt, const struct wv_snap *s, char *out,
+		       size_t cap, const char **bad)
+{
+	struct fmt_field f[FMT_MAXFIELD];
+	int nf = snap_fields(s, f);
+	size_t o = 0;
+
+#define FMT_PUT(str, len) do {						\
+		size_t l_ = (len);					\
+		if (o + l_ < cap) { memcpy(out + o, (str), l_); o += l_; } \
+	} while (0)
+
+	for (const char *c = fmt; *c; c++) {
+		if ((c[0] == '{' && c[1] == '{') || (c[0] == '}' && c[1] == '}')) {
+			FMT_PUT(c, 1);
+			c++;
+			continue;
+		}
+		if (*c != '{') {
+			FMT_PUT(c, 1);
+			continue;
+		}
+		const char *end = strchr(c, '}'), *colon;
+		size_t nl;
+		int prec = -1, k;
+
+		if (!end) {
+			*bad = c;
+			return -1;
+		}
+		colon = memchr(c, ':', (size_t)(end - c));
+		nl = (size_t)((colon ? colon : end) - c - 1);
+		if (colon) {
+			if (end - colon != 2 || colon[1] < '0' || colon[1] > '6') {
+				*bad = c;
+				return -1;
+			}
+			prec = colon[1] - '0';
+		}
+		for (k = 0; k < nf; k++)
+			if (strlen(f[k].name) == nl && strncmp(f[k].name, c + 1, nl) == 0)
+				break;
+		if (k == nf) {
+			*bad = c;
+			return -1;
+		}
+		if (f[k].have) {
+			char num[48];
+			int l = snprintf(num, sizeof(num), "%.*f",
+					 prec >= 0 ? prec : f[k].prec, f[k].v);
+
+			FMT_PUT(num, (size_t)l);
+		} else {
+			FMT_PUT("-", 1);
+		}
+		c = end;
+	}
+#undef FMT_PUT
+	out[o] = '\0';
+	return 0;
+}
+
+/* Check fmt before anything is read: 0, or 1 after saying what is wrong. */
+static int format_check(const char *fmt)
+{
+	struct wv_snap s;
+	char out[16];
+	const char *bad = NULL;
+
+	memset(&s, 0, sizeof(s));
+	if (format_snap(fmt, &s, out, sizeof(out), &bad) == 0)
+		return 0;
+	fprintf(stderr, "wireviewctl: sensors --format: bad field at '%.24s'\n"
+		"Fields: {name} or {name:N} (N decimals, 0-6), {{ and }} for braces.\n"
+		"Names:", bad);
+	struct fmt_field f[FMT_MAXFIELD];
+	int nf = snap_fields(&s, f);
+	for (int i = 0; i < nf; i++)
+		fprintf(stderr, "%s%s", i % 4 ? " " : "\n  ", f[i].name);
+	fprintf(stderr, "\n");
+	return 1;
+}
+
 /* ---------- sensors output (plain and JSON, from one snapshot) ---------- */
 
-static void print_sensors_plain(const struct wv_snap *s)
+static void print_sensors_plain(FILE *f, const struct wv_snap *s)
 {
 	for (int i = 0; i < 8; i++)
 		if (s->have_in & (1u << i))
-			printf("%s: %lld\n", in_labels[i], s->in_mv[i]);
+			fprintf(f, "%s: %lld\n", in_labels[i], s->in_mv[i]);
 	for (int i = 0; i < 7; i++)
 		if (s->have_curr & (1u << i))
-			printf("%s: %lld\n", curr_labels[i], s->curr_ma[i]);
+			fprintf(f, "%s: %lld\n", curr_labels[i], s->curr_ma[i]);
 	for (int i = 0; i < 7; i++)
 		if (s->have_power & (1u << i))
-			printf("%s: %lld\n", power_labels[i], s->power_uw[i]);
+			fprintf(f, "%s: %lld\n", power_labels[i], s->power_uw[i]);
 	for (int i = 0; i < 4; i++)
 		if (s->have_temp & (1u << i))
-			printf("%s: %lld\n", temp_labels[i], s->temp_mc[i]);
+			fprintf(f, "%s: %lld\n", temp_labels[i], s->temp_mc[i]);
 	if (s->fan >= 0)
-		printf("fan_duty: %d\n", s->fan);
+		fprintf(f, "fan_duty: %d\n", s->fan);
 	if (s->have_fault_status)
-		printf("fault_status: %u\n", s->fault_status);
+		fprintf(f, "fault_status: %u\n", s->fault_status);
 	if (s->have_fault_log)
-		printf("fault_log: %u\n", s->fault_log);
+		fprintf(f, "fault_log: %u\n", s->fault_log);
 	if (s->psu_cap_w > 0)
-		printf("psu_cap: %dW\n", s->psu_cap_w);
+		fprintf(f, "psu_cap: %dW\n", s->psu_cap_w);
 	else if (s->psu_cap_w == 0)
-		printf("psu_cap: unknown\n");
+		fprintf(f, "psu_cap: unknown\n");
 	if (s->have_energy)
-		printf("energy_uj: %lld\n", s->energy_uj);
+		fprintf(f, "energy_uj: %lld\n", s->energy_uj);
 	for (int i = 0; i < WV_NALARM; i++)
 		if (s->alarm[i] >= 0)
-			printf("alarm_%s: %d\n", alarm_attrs[i].name, s->alarm[i]);
+			fprintf(f, "alarm_%s: %d\n", alarm_attrs[i].name, s->alarm[i]);
 }
 
 /*
@@ -3034,7 +3834,7 @@ static void json_escape(const char *in, char *out, size_t cap)
  * from the daemon socket and are "" when it cannot be reached; "connected"
  * is false when the module has no fresh readings.
  */
-static void print_sensors_json(const struct wv_snap *snaps, int nsnap)
+static void print_sensors_json(FILE *f, const struct wv_snap *snaps, int nsnap)
 {
 	char host[64] = "wireview";
 	gethostname(host, sizeof(host) - 1);
@@ -3042,12 +3842,12 @@ static void print_sensors_json(const struct wv_snap *snaps, int nsnap)
 	char host_js[sizeof(host) * 6];
 	json_escape(host, host_js, sizeof(host_js));
 
-	printf("{\"host\":\"%s\",\"appVersion\":\"wireviewctl\",\"devices\":[", host_js);
+	fprintf(f, "{\"host\":\"%s\",\"appVersion\":\"wireviewctl\",\"devices\":[", host_js);
 	for (int k = 0; k < nsnap; k++) {
 		const struct wv_snap *s = &snaps[k];
 
 		if (k)
-			printf(",");
+			fprintf(f, ",");
 		char ts[32];
 		time_t now = time(NULL);
 		struct tm tmv;
@@ -3073,7 +3873,7 @@ static void print_sensors_json(const struct wv_snap *snaps, int nsnap)
 		for (int i = 0; i < 4; i++)
 			t[i] = (s->have_temp & (1u << i)) ? s->temp_mc[i] / 1000.0 : -100.0;
 
-		printf("{\"id\":\"%s\",\"name\":\"%s\",\"connected\":%s,"
+		fprintf(f, "{\"id\":\"%s\",\"name\":\"%s\",\"connected\":%s,"
 		       "\"hwRev\":\"%s\",\"fwVer\":\"%s\",\"buildString\":\"%s\",\"timestamp\":\"%s\","
 		       "\"pinVoltage\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
 		       "\"pinCurrent\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
@@ -3088,34 +3888,33 @@ static void print_sensors_json(const struct wv_snap *snaps, int nsnap)
 		       s->psu_cap_w > 0 ? s->psu_cap_w : 0, s->fan > 0 ? s->fan : 0,
 		       s->fault_status, s->fault_log, sum_c, sum_p);
 		if (s->have_energy)
-			printf(",\"energyJ\":%.3f", s->energy_uj / 1e6);
-		printf("}");
+			fprintf(f, ",\"energyJ\":%.3f", s->energy_uj / 1e6);
+		fprintf(f, "}");
 	}
-	printf("]}\n");
+	fprintf(f, "]}\n");
 }
 
-static int cmd_sensors(int argc, char **argv)
+/* One "sensors" reading of the devices addressed, as --json, --format or
+ * the plain lines, into f. Returns 0, or 1 when there was nothing to show
+ * (after saying why on stderr). */
+static int sensors_render(FILE *f, int json, const char *fmt)
 {
-	int json = 0;
-	for (int i = 2; i < argc; i++) {
-		if (strcmp(argv[i], "--json") == 0) {
-			json = 1;
-		} else {
-			fprintf(stderr, "wireviewctl: sensors: unknown option '%s'\n", argv[i]);
-			return 1;
-		}
-	}
+	static struct wv_snap all[WV_MAXDEV];
+	char line[1024];
+	const char *bad;
+	int n;
 
-	struct wv_snap s;
 	if (g_host) {
 		/* --json passes the daemon's own document through unchanged. */
 		static char body[65536];
+		struct wv_snap s;
+
 		if (remote_get_sensors(body, sizeof(body)) < 0)
 			return 1;
-		int n = remote_pick(body, &s);
+		n = remote_pick(body, &s);
 		if (json) {
 			size_t l = strlen(body);
-			printf("%s%s", body, l && body[l - 1] == '\n' ? "" : "\n");
+			fprintf(f, "%s%s", body, l && body[l - 1] == '\n' ? "" : "\n");
 		}
 		if (n < 1) {
 			fprintf(stderr, "wireviewctl: %s: device not connected\n", g_host);
@@ -3125,15 +3924,25 @@ static int cmd_sensors(int argc, char **argv)
 			if (!s.ok)
 				fprintf(stderr, "wireviewctl: %s: the device reports connected=false; "
 					"these readings may be stale\n", g_host);
-			print_sensors_plain(&s);
+			if (fmt) {
+				format_snap(fmt, &s, line, sizeof(line), &bad);
+				fprintf(f, "%s\n", line);
+			} else {
+				print_sensors_plain(f, &s);
+			}
 		}
 		return 0;
 	}
 
-	/* With --device, that device; else every local device. */
-	static struct wv_snap all[WV_MAXDEV];
-	int n;
-	if (g_sel_set) {
+	if (g_serial) {
+		n = ser_read_all(all, 0);
+		if (n == 0) {
+			if (json)
+				print_sensors_json(f, NULL, 0);
+			return 1;
+		}
+	} else if (g_sel_set) {
+		/* With --device, that device; else every local device. */
 		n = read_local(&all[0]) == 0;
 	} else {
 		n = read_local_all(all, WV_MAXDEV);
@@ -3146,24 +3955,277 @@ static int cmd_sensors(int argc, char **argv)
 				"with --device\n");
 		else
 			fprintf(stderr, "wireviewctl: wireview hwmon device not found\n"
-				"Is the wireview_hwmon module loaded?\n");
+				"Is the wireview_hwmon module loaded? Without it, try --serial.\n");
 		if (json)
-			print_sensors_json(NULL, 0);
+			print_sensors_json(f, NULL, 0);
 		return 1;
 	}
 	if (json) {
-		print_sensors_json(all, n);
+		print_sensors_json(f, all, n);
 		return 0;
 	}
 	for (int i = 0; i < n; i++) {
+		if (fmt) {
+			/* One line per device, by index. */
+			format_snap(fmt, &all[i], line, sizeof(line), &bad);
+			fprintf(f, "%s\n", line);
+			continue;
+		}
 		/* One device prints as it always has; several get a header
 		 * line each and a blank line between them. */
 		if (n > 1)
-			printf("%sdevice: %d %s %s\n", i ? "\n" : "", all[i].instance,
-			       all[i].uid[0] ? all[i].uid : "-", all[i].name);
-		print_sensors_plain(&all[i]);
+			fprintf(f, "%sdevice: %d %s %s\n", i ? "\n" : "", all[i].instance,
+				all[i].uid[0] ? all[i].uid : "-", all[i].name);
+		print_sensors_plain(f, &all[i]);
 	}
 	return 0;
+}
+
+/* Replace path with data in one step (a temp file renamed over it), so a
+ * reader never sees half of it. 0, or -1 with errno set. */
+static int write_atomic(const char *path, const char *data, size_t len)
+{
+	char tmp[PATH_MAX];
+	int fd, e;
+
+	if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= (int)sizeof(tmp)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	fd = mkstemp(tmp);
+	if (fd < 0)
+		return -1;
+	if (fchmod(fd, 0644) < 0 || write_all(fd, data, len) < 0) {
+		e = errno;
+		close(fd);
+		unlink(tmp);
+		errno = e;
+		return -1;
+	}
+	if (close(fd) < 0 || rename(tmp, path) < 0) {
+		e = errno;
+		unlink(tmp);
+		errno = e;
+		return -1;
+	}
+	return 0;
+}
+
+static int stderr_mute(void)
+{
+	int saved, nul;
+
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	nul = open("/dev/null", O_WRONLY | O_CLOEXEC);
+	if (nul >= 0) {
+		dup2(nul, STDERR_FILENO);
+		close(nul);
+	}
+	return saved;
+}
+
+static void stderr_restore(int saved)
+{
+	if (saved < 0)
+		return;
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+}
+
+static volatile sig_atomic_t g_watch_stop;
+static void on_watch_sig(int s) { (void)s; g_watch_stop = 1; }
+
+/*
+ * sensors --watch: a reading every ms milliseconds until SIGINT or SIGTERM.
+ * To stdout, or, with output, into that file, replaced whole each time and
+ * left empty while there is no reading and after exit. With --serial the
+ * ports stay open; a device that stops answering is looked for again (all
+ * of them each time when none answers, else every 5 s). A failure is
+ * reported once, until the readings are back.
+ */
+static int sensors_watch(int json, const char *fmt, const char *output, long ms)
+{
+	struct sigaction sa;
+	struct timespec next, last_setup;
+	int failing = 0, rc = 0;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_watch_sig;
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	clock_gettime(CLOCK_MONOTONIC, &next);
+	last_setup = next;
+	if (g_serial)
+		ser_setup(0);
+
+	while (!g_watch_stop) {
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *m;
+		int bad, saved;
+
+		if (g_serial) {
+			int open_ports = 0;
+
+			for (int i = 0; i < g_nports; i++)
+				open_ports += g_ports[i].fd >= 0;
+			if (open_ports == 0 ||
+			    (open_ports < g_nports && ms_since(&last_setup) >= 5000)) {
+				saved = failing ? stderr_mute() : -1;
+				ser_setup(failing);
+				stderr_restore(saved);
+				clock_gettime(CLOCK_MONOTONIC, &last_setup);
+			}
+		}
+
+		m = open_memstream(&buf, &len);
+		if (!m) {
+			perror("wireviewctl: open_memstream");
+			return 1;
+		}
+		saved = failing ? stderr_mute() : -1;
+		bad = sensors_render(m, json, fmt);
+		stderr_restore(saved);
+		fclose(m);
+		if (bad && !failing)
+			fprintf(stderr, "wireviewctl: no reading; trying again every %ld ms\n", ms);
+		else if (!bad && failing)
+			fprintf(stderr, "wireviewctl: reading again\n");
+		failing = bad;
+
+		if (output) {
+			if (write_atomic(output, bad ? "" : buf, bad ? 0 : len) < 0) {
+				fprintf(stderr, "wireviewctl: %s: %s\n", output, strerror(errno));
+				free(buf);
+				rc = 1;
+				break;
+			}
+		} else if (!bad) {
+			/* Plain readings are several lines: a blank line
+			 * between two. */
+			fwrite(buf, 1, len, stdout);
+			if (!json && !fmt)
+				putchar('\n');
+			fflush(stdout);
+		}
+		free(buf);
+
+		next.tv_sec += ms / 1000;
+		next.tv_nsec += (ms % 1000) * 1000000L;
+		if (next.tv_nsec >= 1000000000L) {
+			next.tv_sec++;
+			next.tv_nsec -= 1000000000L;
+		}
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec > next.tv_sec ||
+		    (now.tv_sec == next.tv_sec && now.tv_nsec > next.tv_nsec))
+			next = now;	/* late: no catching up */
+		while (!g_watch_stop &&
+		       clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR)
+			;
+	}
+	if (output && rc == 0)
+		write_atomic(output, "", 0);	/* no stale reading after exit */
+	ser_close_all();
+	return rc;
+}
+
+/* Option value: "--opt VALUE" or "--opt=VALUE". NULL if argv[*i] is not
+ * opt; *missing is set when the value is missing. */
+static const char *opt_value(int argc, char **argv, int *i, const char *opt,
+			     int *missing)
+{
+	size_t l = strlen(opt);
+
+	if (strncmp(argv[*i], opt, l) != 0)
+		return NULL;
+	if (argv[*i][l] == '=')
+		return argv[*i] + l + 1;
+	if (argv[*i][l] != '\0')
+		return NULL;
+	if (*i + 1 >= argc) {
+		*missing = 1;
+		return NULL;
+	}
+	return argv[++*i];
+}
+
+static int cmd_sensors(int argc, char **argv)
+{
+	const char *fmt = NULL, *output = NULL, *watch = NULL, *v;
+	int json = 0, missing = 0, rc;
+	long ms = 0;
+
+	for (int i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "--json") == 0) {
+			json = 1;
+		} else if ((v = opt_value(argc, argv, &i, "--format", &missing))) {
+			fmt = v;
+		} else if ((v = opt_value(argc, argv, &i, "--watch", &missing))) {
+			watch = v;
+		} else if ((v = opt_value(argc, argv, &i, "--output", &missing))) {
+			output = v;
+		} else if (missing) {
+			fprintf(stderr, "wireviewctl: sensors: %s needs a value\n", argv[i]);
+			return 1;
+		} else {
+			fprintf(stderr, "wireviewctl: sensors: unknown option '%s'\n", argv[i]);
+			return 1;
+		}
+	}
+	if (json && fmt) {
+		fprintf(stderr, "wireviewctl: sensors: --json and --format exclude each other\n");
+		return 1;
+	}
+	if (fmt && format_check(fmt))
+		return 1;
+	if (output && !output[0]) {
+		fprintf(stderr, "wireviewctl: sensors: --output needs a file name\n");
+		return 1;
+	}
+	if (watch) {
+		char *end;
+
+		errno = 0;
+		ms = strtol(watch, &end, 10);
+		if (errno || end == watch || *end || ms < 100 || ms > 3600000) {
+			fprintf(stderr, "wireviewctl: sensors: --watch takes milliseconds, "
+				"100 to 3600000\n");
+			return 1;
+		}
+		return sensors_watch(json, fmt, output, ms);
+	}
+
+	if (g_serial && ser_setup(0) < 0) {
+		if (json)
+			print_sensors_json(stdout, NULL, 0);
+		return 1;
+	}
+	if (output) {
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *m = open_memstream(&buf, &len);
+
+		if (!m) {
+			perror("wireviewctl: open_memstream");
+			ser_close_all();
+			return 1;
+		}
+		rc = sensors_render(m, json, fmt);
+		fclose(m);
+		if (write_atomic(output, rc ? "" : buf, rc ? 0 : len) < 0) {
+			fprintf(stderr, "wireviewctl: %s: %s\n", output, strerror(errno));
+			rc = 1;
+		}
+		free(buf);
+	} else {
+		rc = sensors_render(stdout, json, fmt);
+	}
+	ser_close_all();
+	return rc;
 }
 
 /* ---------- top drawing ---------- */
@@ -4072,7 +5134,8 @@ static int cmd_config(int argc, char **argv)
 static void usage(void)
 {
 	fprintf(stderr,
-		"Usage: wireviewctl [--device DEV] [--host H[:port] [--secret-file FILE]] <command> [args]\n"
+		"Usage: wireviewctl [--device DEV] [--host H[:port] [--secret-file FILE]]\n"
+		"                   [--serial[=PORT]] <command> [args]\n"
 		"\n"
 		"Global options:\n"
 		"  --device DEV      The device to address when several are attached: its\n"
@@ -4089,13 +5152,19 @@ static void usage(void)
 		"  --secret-file FILE  Shared secret for signed writes: the passphrase, or a\n"
 		"                    file with a secret= line (like /etc/wireview/config).\n"
 		"                    Without it, $WIREVIEW_SECRET is used.\n"
+		"  --serial[=PORT]   Read the device over its serial port, with no daemon\n"
+		"                    or module: devices, info, build and sensors. Every\n"
+		"                    WireView on USB, or the one at PORT\n"
+		"                    (/dev/ttyACM0, /dev/serial/by-id/...). The port must\n"
+		"                    be free: not held by wireviewd or the WireView app.\n"
 		"\n"
-		"Commands (require wireviewd running):\n"
+		"Commands (require wireviewd running, or --serial where noted):\n"
 		"  devices           List the devices wireviewd drives: index (the hwmon device\n"
 		"                    wireview, wireview1, ...), state, USB serial, UID, edition,\n"
 		"                    firmware, serial port, USB port and hwmon directory\n"
+		"                    (--serial: the devices on USB, indexed by port)\n"
 		"  info              Show device firmware, UID, build, product and edition\n"
-		"                    (every device, or the --device one)\n"
+		"                    (every device, or the --device one; also --serial)\n"
 		"  clear-faults [STATUS_MASK [LOG_MASK]]\n"
 		"                    Clear faults. Masks are hex bits to clear (default FFFF,\n"
 		"                    i.e. all active faults and the whole fault log)\n"
@@ -4103,7 +5172,7 @@ static void usage(void)
 		"  write-config FILE Write device config (hex from file)\n"
 		"  screen CMD        Change display (main|simple|current|temp|status|same|pause|resume)\n"
 		"  nvm CMD           NVM operation (load|store|reset|load-cal|store-cal|load-cal-factory|store-cal-factory)\n"
-		"  build             Show firmware build string\n"
+		"  build             Show firmware build string (also --serial)\n"
 		"  bootloader        Enter DFU bootloader mode\n"
 		"  flash [FILE] [-y] [--force]\n"
 		"                    Flash firmware (.hex or .bin) via DFU (needs dfu-util;\n"
@@ -4115,10 +5184,20 @@ static void usage(void)
 		"                    a build before 2026-09-02; --force overrides that.\n"
 		"                    -y only skips the confirmation prompt.\n"
 		"\n"
-		"Commands (require wireview_hwmon module):\n"
-		"  sensors [--json]  Show all sensor readings from hwmon sysfs, for every\n"
+		"Commands (require wireview_hwmon module, --serial or --host):\n"
+		"  sensors [--json | --format FMT] [--watch MS] [--output FILE]\n"
+		"                    Show all sensor readings from hwmon sysfs, for every\n"
 		"                    device (or the --device one); --json prints the same\n"
-		"                    schema as the daemon's GET /sensors\n"
+		"                    schema as the daemon's GET /sensors.\n"
+		"                    --format prints one line per device from FMT, where\n"
+		"                    {name} is a reading: a name sensors prints, in V, A,\n"
+		"                    W, degC or J instead of mV, mA, uW, m-degC or uJ\n"
+		"                    ({total_power_w}, {pin1_current_a}), or energy_wh,\n"
+		"                    max_pin_current_a; {name:N} gives N decimals.\n"
+		"                    --watch reads again every MS ms until stopped (with\n"
+		"                    --serial the port stays open). --output writes to\n"
+		"                    FILE instead, replacing it whole each time and\n"
+		"                    leaving it empty while there is no reading.\n"
 		"\n"
 		"Monitor:\n"
 		"  top [--host H[:port][,H2...]]... [--interval MS]\n"
@@ -4169,6 +5248,13 @@ int main(int argc, char **argv)
 			else
 				g_secret_file = argv[argi + 1];
 			argi += 2;
+		} else if (strcmp(o, "--serial") == 0) {
+			g_serial = 1;
+			argi++;
+		} else if (strncmp(o, "--serial=", 9) == 0) {
+			g_serial = 1;
+			g_serial_port = o + 9;
+			argi++;
 		} else if (strncmp(o, "--device=", 9) == 0) {
 			g_device = o + 9;
 			argi++;
@@ -4188,6 +5274,14 @@ int main(int argc, char **argv)
 	}
 	if (g_host && !g_host[0]) {
 		fprintf(stderr, "wireviewctl: --host needs a host name\n");
+		return 1;
+	}
+	if (g_serial_port && !g_serial_port[0]) {
+		fprintf(stderr, "wireviewctl: --serial= needs a port, e.g. --serial=/dev/ttyACM0\n");
+		return 1;
+	}
+	if (g_serial && g_host) {
+		fprintf(stderr, "wireviewctl: --serial and --host exclude each other\n");
 		return 1;
 	}
 	argv += argi - 1;
@@ -4215,8 +5309,19 @@ int main(int argc, char **argv)
 		fprintf(stderr, "wireviewctl: --device needs a device\n");
 		return 1;
 	}
-	/* config talks to the daemon about itself, and help needs nothing. */
-	if (g_device && strcmp(cmd, "config") != 0 && strcmp(cmd, "help") != 0 &&
+	/* --serial reads the device itself; everything else goes through
+	 * wireviewd. */
+	if (g_serial && strcmp(cmd, "devices") != 0 && strcmp(cmd, "info") != 0 &&
+	    strcmp(cmd, "build") != 0 && strcmp(cmd, "sensors") != 0 &&
+	    strcmp(cmd, "help") != 0 && strcmp(cmd, "--help") != 0 &&
+	    strcmp(cmd, "-h") != 0) {
+		fprintf(stderr, "wireviewctl: --serial reads only: devices, info, build "
+			"and sensors.\n%s needs wireviewd.\n", cmd);
+		return 1;
+	}
+	/* config talks to the daemon about itself, and help needs nothing.
+	 * With --serial, ser_setup() picks the --device one. */
+	if (g_device && !g_serial && strcmp(cmd, "config") != 0 && strcmp(cmd, "help") != 0 &&
 	    strcmp(cmd, "--help") != 0 && strcmp(cmd, "-h") != 0 &&
 	    strcmp(cmd, "devices") != 0 && resolve_device())
 		return 1;

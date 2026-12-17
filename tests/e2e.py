@@ -24,6 +24,7 @@ WIREVIEW_E2E_KEEP=1 keeps the temp dir.
 """
 
 import errno
+import fcntl
 import glob
 import grp
 import http.client
@@ -39,6 +40,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 
@@ -1172,6 +1174,166 @@ exit 74
           "multi: the WireView II is reported once", log[-400:])
 
 
+# ---- wireviewctl --serial: no daemon, no module ----
+
+def run_serial(tmp):
+    """wireviewctl --serial reads the devices over their ports, with no
+    daemon and no module: found by scanning the fake /sys or named with
+    --serial=PORT. The readings are what the module would publish, fault
+    bits are debounced, a corrupt frame is read again, --format and --watch
+    work, a busy port is reported, and the port gets its settings back."""
+    for d in ("sys", "dev"):
+        shutil.rmtree(os.path.join(tmp, d), ignore_errors=True)
+    # A: external sensors absent, PSU cap 450 W, wire over-current (bit 3)
+    # in every frame. B: the defaults.
+    devA = fd.FakeWireView(fw_version=FW_VERSION, uid=UID_A, build=b"A build",
+                           product_id=6, sensors=fd.pack_sensors(
+                               pins=PINS_A, hpwr_cap=1, fault_status=0x0008))
+    devB = fd.FakeWireView(fw_version=FW_VERSION, uid=UID_B, build=b"B build",
+                           product_id=5, sensors=fd.pack_sensors(pins=PINS_B))
+    devA.start(link=os.path.join(tmp, "ttyWVA"))
+    devB.start()
+    fake_port(tmp, 0, "3-4", SERIAL_A, devA.path)
+    fake_port(tmp, 1, "3-6", SERIAL_B, devB.path)
+    portA = os.path.join(tmp, "dev", "ttyACM0")
+    env = daemon_env()
+    watcher = None
+
+    def kv(text):
+        return dict(ln.split(": ", 1) for ln in text.splitlines() if ": " in ln)
+
+    try:
+        r = ctl(tmp, "--serial", "devices", env=env)
+        check(r.returncode == 0 and UID_A_HEX in r.stdout and
+              UID_B_HEX in r.stdout and SERIAL_A in r.stdout and
+              " 3-4 " in r.stdout and portA in r.stdout,
+              "serial: devices lists both ports found in /sys",
+              r.stdout + r.stderr)
+
+        r = ctl(tmp, "--serial", "--device", SERIAL_B[-4:], "sensors", env=env)
+        v = kv(r.stdout)
+        check(r.returncode == 0 and v.get("pin1_voltage_mv") == "11500" and
+              v.get("pin6_current_ma") == "2000" and
+              v.get("total_power_uw") == str(6 * 11500 * 2000) and
+              v.get("pin1_power_uw") == str(11500 * 2000) and
+              v.get("fan_duty") == "42" and v.get("psu_cap") == "600W" and
+              v.get("temp_onboard_in_mc") == "35500" and
+              "temp_external1_mc" not in v and "energy_uj" not in v and
+              v.get("alarm_pin1_current") == "0",
+              "serial: --device picks B and its readings are the module's",
+              r.stdout + r.stderr)
+
+        r = ctl(tmp, f"--serial={portA}", "sensors", env=env)
+        v = kv(r.stdout)
+        check(r.returncode == 0 and v.get("psu_cap") == "450W" and
+              v.get("fault_status") == "8" and
+              v.get("alarm_pin1_current") == "1" and
+              v.get("alarm_total_current") == "0" and
+              v.get("alarm_temp_onboard_in") == "0",
+              "serial: --serial=PORT, PSU cap and a debounced fault bit",
+              r.stdout + r.stderr)
+
+        r = ctl(tmp, "--serial", "sensors", "--json", env=env)
+        try:
+            doc = json.loads(r.stdout)
+        except ValueError:
+            doc = {}
+        devs = doc.get("devices", [])
+        check(r.returncode == 0 and [d.get("id") for d in devs] ==
+              [UID_A_HEX, UID_B_HEX] and
+              devs[0].get("name") == "WireView Pro II Noctua Edition" and
+              devs[0].get("ext1C") == -100.0 and devs[0].get("psuCapW") == 450,
+              "serial: --json lists both devices", r.stdout + r.stderr)
+
+        fmt = "{total_power_w:0} W {max_pin_current_a} A {temp_external1_c}"
+        r = ctl(tmp, "--serial", "sensors", "--format", fmt, env=env)
+        check(r.returncode == 0 and r.stdout == "72 W 1.00 A -\n138 W 2.00 A -\n",
+              "serial: --format prints a line per device",
+              repr(r.stdout + r.stderr))
+
+        devA.inject_corrupt(1)
+        r = ctl(tmp, f"--serial={portA}", "sensors", "--format",
+                "{total_power_w}", env=env)
+        check(r.returncode == 0 and r.stdout == "72.0\n" and
+              devA.corrupt_sent == 1,
+              "serial: a corrupt frame is read again", repr(r.stdout + r.stderr))
+
+        r = ctl(tmp, "--serial", "--device", "0", "info", env=env)
+        v = kv(r.stdout)
+        check(r.returncode == 0 and v.get("firmware") == str(FW_VERSION) and
+              v.get("build") == "A build" and v.get("product") == "EF06" and
+              v.get("config_version") == "2" and v.get("port") == portA,
+              "serial: info", r.stdout + r.stderr)
+
+        r = ctl(tmp, "--serial", "screen", "main", env=env)
+        check(r.returncode == 1 and "reads only" in r.stderr,
+              "serial: commands that write need wireviewd", r.stderr)
+
+        # Settings and exclusive use: hold the port as wireviewd does.
+        own = os.open(portA, os.O_RDWR | os.O_NOCTTY)
+        try:
+            t = termios.tcgetattr(own)
+            t[6][termios.VMIN], t[6][termios.VTIME] = 0, 10
+            termios.tcsetattr(own, termios.TCSANOW, t)
+            before = termios.tcgetattr(own)
+            ctl(tmp, f"--serial={portA}", "sensors", env=env)
+            check(termios.tcgetattr(own) == before,
+                  "serial: the port gets its settings back")
+            # Root gets past TIOCEXCL at open() and must back off by
+            # itself (TIOCGEXCL).
+            fcntl.ioctl(own, termios.TIOCEXCL)
+            r = ctl(tmp, f"--serial={portA}", "sensors", env=env)
+            fcntl.ioctl(own, termios.TIOCNXCL)
+            check(r.returncode == 1 and "is in use" in r.stderr and
+                  termios.tcgetattr(own) == before,
+                  "serial: a port in use is reported and left alone", r.stderr)
+        finally:
+            os.close(own)
+
+        # --watch into a file: the readings follow the device, the file is
+        # empty while it is gone and after exit, and nothing is left over.
+        out = os.path.join(tmp, "hud")
+        watcher = subprocess.Popen(
+            [os.path.join(tmp, "wireviewctl"), "--serial", "--device",
+             SERIAL_A, "sensors", "--format", "{total_power_w:0} W",
+             "--watch", "100", "--output", out],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True)
+
+        def hud():
+            try:
+                return open(out).read()
+            except OSError:
+                return None
+        check(wait_until(lambda: hud() == "72 W\n", 5),
+              "serial: --watch writes the reading", repr(hud()))
+        devA.sensors = fd.pack_sensors(pins=PINS_B)
+        check(wait_until(lambda: hud() == "138 W\n", 5),
+              "serial: --watch follows the device", repr(hud()))
+        devA.unplug()
+        check(wait_until(lambda: hud() == "", 5),
+              "serial: --watch empties the file while the device is gone",
+              repr(hud()))
+        devA.replug()
+        check(wait_until(lambda: hud() == "138 W\n", 10),
+              "serial: --watch finds the device again", repr(hud()))
+        watcher.send_signal(signal.SIGTERM)
+        rc = watcher.wait(5)
+        err = watcher.stderr.read()
+        watcher = None
+        left = [f for f in os.listdir(tmp) if f.startswith("hud.")]
+        check(rc == 0 and hud() == "" and not left and
+              err.count("trying again") == 1 and "reading again" in err,
+              "serial: --watch exits 0 on SIGTERM, file empty, one report",
+              f"rc={rc} hud={hud()!r} left={left} stderr={err!r}")
+    finally:
+        if watcher:
+            watcher.kill()
+            watcher.wait()
+        devA.stop()
+        devB.stop()
+
+
 def run_listener_retry(tmp):
     """The listener's port is taken when the daemon starts (WireView Mini
     publishes on 9876 itself until it sees the daemon): the daemon starts
@@ -1776,7 +1938,8 @@ def main():
         build(tmp, group or NO_GROUP)
         check_fake_reassembly()
         for step in (run, run_noctua, run_wireview2, run_reload,
-                     run_listener_retry, run_unprivileged, run_multi):
+                     run_listener_retry, run_unprivileged, run_multi,
+                     run_serial):
             try:
                 step(tmp)
             except Exception as e:  # report, then go on to the summary
