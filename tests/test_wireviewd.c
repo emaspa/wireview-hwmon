@@ -1103,20 +1103,150 @@ static void test_editions(void)
 {
 	CHECK_EQ_STR(edition_name(0xEF, 5), "WireView Pro II");
 	CHECK_EQ_STR(edition_name(0xEF, 6), "WireView Pro II Noctua Edition");
-	/* The WireView II family and anything else: not driven. */
+	CHECK_EQ_STR(edition_name(0xEF, 7), "WireView II");
+	CHECK_EQ_STR(edition_name(0xEF, 8), "WireView II Phanteks Edition");
+	/* Anything else: not driven. */
 	for (int p = 0; p < 256; p++)
-		if (p != 5 && p != 6)
+		if (p < 5 || p > 8)
 			CHECK(edition_name(0xEF, (uint8_t)p) == NULL);
 	CHECK(edition_name(0x00, 5) == NULL);
 	CHECK(edition_name(0xEE, 6) == NULL);
-	CHECK(edition_name(0xFF, 5) == NULL);
+	CHECK(edition_name(0xFF, 8) == NULL);
 
-	CHECK(is_wireview2(0xEF, 7));
-	CHECK(is_wireview2(0xEF, 8));
-	CHECK(!is_wireview2(0xEF, 5));
-	CHECK(!is_wireview2(0xEF, 6));
-	CHECK(!is_wireview2(0xEF, 9));
-	CHECK(!is_wireview2(0x00, 7));
+	CHECK_EQ_INT(edition_family(0xEF, 5), WV_FAMILY_PRO2);
+	CHECK_EQ_INT(edition_family(0xEF, 6), WV_FAMILY_PRO2);
+	CHECK_EQ_INT(edition_family(0xEF, 7), WV_FAMILY_WV2);
+	CHECK_EQ_INT(edition_family(0xEF, 8), WV_FAMILY_WV2);
+	CHECK_EQ_INT(edition_family(0xEE, 8), WV_FAMILY_PRO2);
+
+	/* Unknown Thermal Grizzly products are reported, others ignored. */
+	CHECK(is_unsupported_tg(0xEF, 9));
+	CHECK(is_unsupported_tg(0xEF, 0));
+	for (int p = 5; p <= 8; p++)
+		CHECK(!is_unsupported_tg(0xEF, (uint8_t)p));
+	CHECK(!is_unsupported_tg(0x00, 9));
+}
+
+/* Config sizes and the WireView II's strict write size. */
+static void test_config_size(void)
+{
+	struct device_info di = { .vendor_id = 0xEF, .product_id = 5 };
+
+	di.family = WV_FAMILY_PRO2;
+	di.config_version = 0;
+	CHECK_EQ_INT(config_size(&di), 72);
+	di.config_version = 1;
+	CHECK_EQ_INT(config_size(&di), 74);
+	di.config_version = 2;
+	CHECK_EQ_INT(config_size(&di), 96);
+	di.config_version = 9;
+	CHECK_EQ_INT(config_size(&di), 96);
+	/* Pro II writes of any size pass, as they always did. */
+	CHECK(config_write_fits(&di, 72));
+	CHECK(config_write_fits(&di, 52));
+
+	di.product_id = 8;
+	di.family = WV_FAMILY_WV2;
+	di.config_version = 0;
+	CHECK_EQ_INT(config_size(&di), 52);
+	CHECK(config_write_fits(&di, 52));
+	CHECK(!config_write_fits(&di, 51));
+	CHECK(!config_write_fits(&di, 72));
+	CHECK(!config_write_fits(&di, 96));
+	/* A config version this daemon does not know: nothing fits. */
+	di.config_version = 1;
+	CHECK_EQ_INT(config_size(&di), -1);
+	CHECK(!config_write_fits(&di, 52));
+}
+
+/* A WireView II frame in the Pro II layout. */
+static void test_frame_from_wv2(void)
+{
+	uint8_t raw[104];
+	struct sensor_struct_wv2 w;
+	struct sensor_struct ss;
+
+	/* Offsets of Thermal Grizzly's SensorStruct (Pack=4). */
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, vdd), 8);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, fan_duty), 10);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, fan_tach), 12);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, pins), 16);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, total_power), 88);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, total_current), 92);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, avg_voltage), 96);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, hpwr_cap), 98);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, fault_status), 100);
+	CHECK_EQ_INT(offsetof(struct sensor_struct_wv2, fault_log), 102);
+
+	/* Built byte by byte, as the device sends it. */
+	memset(raw, 0, sizeof(raw));
+	raw[0] = 0x1F; raw[1] = 0x01;		/* TS1 28.7 C */
+	raw[2] = 0x2C; raw[3] = 0x01;		/* TS2 30.0 C */
+	raw[4] = 0x99; raw[5] = 0x99;		/* reserved */
+	raw[6] = 0x99; raw[7] = 0x99;
+	raw[8] = 0x88; raw[9] = 0x13;		/* Vdd 5000 mV */
+	raw[10] = 40;				/* fan duty */
+	raw[12] = 0xD0; raw[13] = 0x07;		/* tach 2000 */
+	for (int i = 0; i < 6; i++) {
+		uint8_t *p = raw + 16 + 12 * i;
+		uint16_t mv = (uint16_t)(12000 + i);
+		uint32_t ma = 1000u * (uint32_t)(i + 1);
+
+		p[0] = (uint8_t)mv; p[1] = (uint8_t)(mv >> 8);
+		p[4] = (uint8_t)ma; p[5] = (uint8_t)(ma >> 8);
+	}
+	raw[88] = 0x40; raw[89] = 0x42; raw[90] = 0x0F;	/* 1000000 */
+	raw[92] = 0x08; raw[93] = 0x52;			/* 21000 mA */
+	raw[96] = 0xE2; raw[97] = 0x2E;			/* 12002 mV */
+	raw[98] = 1;					/* 450 W */
+	raw[100] = 0x08;				/* WIRE_OCP */
+	raw[102] = 0x18;
+	memcpy(&w, raw, sizeof(w));
+	memset(&ss, 0xAB, sizeof(ss));
+	frame_from_wv2(&w, &ss);
+
+	CHECK_EQ_INT(ss.ts[0], 287);
+	CHECK_EQ_INT(ss.ts[1], 300);
+	CHECK_EQ_INT(ss.ts[2], TS_ABSENT);
+	CHECK_EQ_INT(ss.ts[3], TS_ABSENT);
+	CHECK_EQ_INT(ss.vdd, 5000);
+	CHECK_EQ_INT(ss.fan_duty, 40);
+	CHECK_EQ_INT(ss._pad1, 0);
+	CHECK_EQ_INT(ss._pad2, 0);
+	for (int i = 0; i < 6; i++) {
+		CHECK_EQ_INT(ss.pins[i].voltage, 12000 + i);
+		CHECK_EQ_INT(ss.pins[i].current, 1000 * (i + 1));
+	}
+	CHECK_EQ_INT(ss.total_power, 1000000);
+	CHECK_EQ_INT(ss.total_current, 21000);
+	CHECK_EQ_INT(ss.avg_voltage, 12002);
+	CHECK_EQ_INT(ss.hpwr_cap, 1);
+	CHECK_EQ_INT(ss.fault_status, 0x08);
+	CHECK_EQ_INT(ss.fault_log, 0x18);
+	CHECK(frame_is_sane(&ss));
+
+	/* read_sensors() takes 104 bytes from a WireView II, 100 from a
+	 * Pro II: what is left over shows which. */
+	int sp[2];
+	uint8_t junk[4] = { 1, 2, 3, 4 }, left[8];
+
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) < 0) {
+		CHECK(0);
+		return;
+	}
+	CHECK(write(sp[1], raw, sizeof(raw)) == sizeof(raw));
+	CHECK(write(sp[1], junk, sizeof(junk)) == sizeof(junk));
+	CHECK_EQ_INT(read_sensors(sp[0], WV_FAMILY_WV2, &ss), 0);
+	CHECK_EQ_INT(ss.ts[2], TS_ABSENT);
+	CHECK_EQ_INT(ss.pins[5].current, 6000);
+	CHECK(read(sp[0], left, sizeof(left)) == 4);
+	CHECK(write(sp[1], raw, 100) == 100);
+	CHECK_EQ_INT(read_sensors(sp[0], WV_FAMILY_PRO2, &ss), 0);
+	CHECK_EQ_INT(ss.ts[2], (int16_t)0x9999);
+	/* The Pro II reads the tachometer as the first pin's voltage. */
+	CHECK_EQ_INT(ss.pins[0].voltage, 2000);
+	close(sp[0]);
+	close(sp[1]);
 }
 
 /* Run query_device_info() against a socket preloaded with the device's
@@ -1183,16 +1313,24 @@ static void test_query_device_info(void)
 		CHECK_EQ_STR(dev_info.build_string, "build 1.0");
 	}
 
-	/* The WireView II family is told apart from the rest; the query
-	 * stops at the vendor data either way. */
+	/* The WireView II family is driven, as its own family. */
 	for (int p = 7; p <= 8; p++) {
 		n = device_answers(a, 0xEF, (uint8_t)p, "build 1.0");
-		CHECK_EQ_INT(query_with(a, n), QUERY_UNSUPPORTED);
-		CHECK(!dev_info.valid);
+		CHECK_EQ_INT(query_with(a, n), 0);
+		CHECK(dev_info.valid);
 		CHECK_EQ_INT(dev_info.product_id, p);
+		CHECK_EQ_INT(dev_info.family, WV_FAMILY_WV2);
 	}
+	n = device_answers(a, 0xEF, 5, "build 1.0");
+	CHECK_EQ_INT(query_with(a, n), 0);
+	CHECK_EQ_INT(dev_info.family, WV_FAMILY_PRO2);
+
+	/* Another Thermal Grizzly product is told apart from the rest; the
+	 * query stops at the vendor data either way. */
 	n = device_answers(a, 0xEF, 9, "x");
-	CHECK_EQ_INT(query_with(a, n), -1);
+	CHECK_EQ_INT(query_with(a, n), QUERY_UNSUPPORTED);
+	CHECK(!dev_info.valid);
+	CHECK_EQ_INT(dev_info.product_id, 9);
 	n = device_answers(a, 0xEE, 5, "x");
 	CHECK_EQ_INT(query_with(a, n), -1);
 	CHECK_EQ_INT(query_with(a, 2), -1);	/* short vendor data */
@@ -1272,7 +1410,7 @@ static void test_device_info_reply(void)
 	memset(&dev_info, 0, sizeof(dev_info));
 }
 
-/* A WireView II is reported once per device, however often the connect
+/* An unsupported product is reported once per device, however often the connect
  * loop retries; a new device or a new path is reported again. */
 static void test_unsupported_report(void)
 {
@@ -1289,21 +1427,21 @@ static void test_unsupported_report(void)
 
 	memset(g_memo, 0, sizeof(g_memo));
 	CHECK(!unsupported_known("/dev/ttyACM0"));
-	unsupported_report("/dev/ttyACM0", "S1", 7);
+	unsupported_report("/dev/ttyACM0", "S1", 9);
 	CHECK(unsupported_known("/dev/ttyACM0"));
 	CHECK(!unsupported_known("/dev/ttyACM1"));
-	unsupported_report("/dev/ttyACM0", "S1", 7);	/* retry: quiet */
-	unsupported_report("/dev/ttyACM0", "S1", 7);
-	unsupported_report("/dev/ttyACM0", "S1", 8);	/* another device */
-	unsupported_report("/dev/ttyACM1", "S2", 8);	/* another path */
+	unsupported_report("/dev/ttyACM0", "S1", 9);	/* retry: quiet */
+	unsupported_report("/dev/ttyACM0", "S1", 9);
+	unsupported_report("/dev/ttyACM0", "S1", 10);	/* another device */
+	unsupported_report("/dev/ttyACM1", "S2", 10);	/* another path */
 	/* The port left the scan (unplugged): forgotten. */
 	struct wv_candidate still = { .tty = "/dev/ttyACM0", .usb_serial = "S1" };
 	memo_prune(&still, 1);
 	CHECK(unsupported_known("/dev/ttyACM0"));
 	CHECK(!unsupported_known("/dev/ttyACM1"));
-	unsupported_report("/dev/ttyACM1", "S2", 8);
+	unsupported_report("/dev/ttyACM1", "S2", 10);
 	/* Another USB serial on the same path is another device. */
-	unsupported_report("/dev/ttyACM1", "S3", 8);
+	unsupported_report("/dev/ttyACM1", "S3", 10);
 	unsupported_forget("/dev/ttyACM1");
 	CHECK(!unsupported_known("/dev/ttyACM1"));
 	memset(g_memo, 0, sizeof(g_memo));
@@ -1316,11 +1454,11 @@ static void test_unsupported_report(void)
 	errs[n] = '\0';
 	fclose(tf);
 	CHECK_EQ_STR(errs,
-		     "wireviewd: /dev/ttyACM0: WireView II (product 7) is not supported yet\n"
-		     "wireviewd: /dev/ttyACM0: WireView II (product 8) is not supported yet\n"
-		     "wireviewd: /dev/ttyACM1: WireView II (product 8) is not supported yet\n"
-		     "wireviewd: /dev/ttyACM1: WireView II (product 8) is not supported yet\n"
-		     "wireviewd: /dev/ttyACM1: WireView II (product 8) is not supported yet\n");
+		     "wireviewd: /dev/ttyACM0: Thermal Grizzly product 9 is not supported\n"
+		     "wireviewd: /dev/ttyACM0: Thermal Grizzly product 10 is not supported\n"
+		     "wireviewd: /dev/ttyACM1: Thermal Grizzly product 10 is not supported\n"
+		     "wireviewd: /dev/ttyACM1: Thermal Grizzly product 10 is not supported\n"
+		     "wireviewd: /dev/ttyACM1: Thermal Grizzly product 10 is not supported\n");
 }
 
 /* ---- GET /sensors body ---- */
@@ -2412,6 +2550,8 @@ int main(void)
 	test_write_hwmon();
 	test_energy();
 	test_editions();
+	test_config_size();
+	test_frame_from_wv2();
 	test_query_device_info();
 	test_device_info_reply();
 	test_unsupported_report();

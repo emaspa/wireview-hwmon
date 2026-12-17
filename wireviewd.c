@@ -4,9 +4,11 @@
  * Reads sensor data from the WireView Pro II device over serial and
  * writes it to /dev/wireview-hwmon for the wireview_hwmon kernel module.
  * Also exposes a Unix socket for bidirectional command relay from apps.
- * Both editions are driven: the WireView Pro II and the WireView Pro II
- * Noctua Edition (vendor 0xEF, product 5 or 6). The WireView II family
- * (products 7 and 8) is recognized but not supported.
+ * Four products are driven: the WireView Pro II and its Noctua Edition
+ * (vendor 0xEF, product 5 or 6), and the WireView II and its Phanteks
+ * Edition (7 or 8), which have their own sensor frame and config layout and
+ * no screen. Another Thermal Grizzly product is reported once as not
+ * supported.
  *
  * Several devices are driven at once, up to MAX_DEVICES. Each gets a
  * stable index, kept in STATE_DIR/devices, and its own hwmon instance
@@ -233,6 +235,37 @@ struct __attribute__((packed)) sensor_struct {
 	uint16_t fault_log;
 };
 
+/*
+ * SensorStruct of the WireView II family (Pack=4): a fan tachometer after
+ * the fan duty moves the pins 4 bytes on, to 104 bytes. ts[2] and ts[3]
+ * are reserved: the family has two onboard sensors and no external ones.
+ * Thermal Grizzly's client reads neither the duty nor the tachometer of
+ * these devices, and the Phanteks Edition is passively cooled; the duty
+ * goes to pwm1 as for the Pro II, the tachometer is not published.
+ */
+struct __attribute__((packed)) sensor_struct_wv2 {
+	int16_t  ts[4];
+	uint16_t vdd;
+	uint8_t  fan_duty;
+	uint8_t  _pad1;
+	uint16_t fan_tach;
+	uint16_t _pad_tach;
+	struct power_sensor pins[6];
+	uint32_t total_power;
+	uint32_t total_current;
+	uint16_t avg_voltage;
+	uint8_t  hpwr_cap;
+	uint8_t  _pad2;
+	uint16_t fault_status;
+	uint16_t fault_log;
+};
+
+_Static_assert(sizeof(struct sensor_struct) == 100, "Pro II frame size");
+_Static_assert(sizeof(struct sensor_struct_wv2) == 104, "WireView II frame size");
+
+/* A temperature the device does not report, out of every valid range. */
+#define TS_ABSENT INT16_MAX
+
 /* VendorDataStruct ids (CMD_READ_VENDOR_DATA bytes 0 and 1). Thermal
  * Grizzly's own client picks the device class by product id. */
 #define WV_VENDOR_TG            0xEF
@@ -241,14 +274,27 @@ struct __attribute__((packed)) sensor_struct {
 #define WV_PRODUCT_WV2          0x07	/* WireView II: other frame/config */
 #define WV_PRODUCT_WV2_PHANTEKS 0x08	/* WireView II Phanteks Edition */
 
+/*
+ * Device families. Both speak the same commands; the WireView II family
+ * has its own sensor frame (struct sensor_struct_wv2) and config layout,
+ * and no screen, as Thermal Grizzly's WireView2Device class shows.
+ */
+enum wv_family {
+	WV_FAMILY_PRO2,		/* WireView Pro II, Noctua Edition */
+	WV_FAMILY_WV2,		/* WireView II, Phanteks Edition */
+};
+
 /* Products this daemon drives, with the edition name the Thermal Grizzly
  * client shows for each. */
 static const struct {
 	uint8_t product_id;
 	const char *name;
+	enum wv_family family;
 } wv_editions[] = {
-	{ WV_PRODUCT_PRO2,        "WireView Pro II" },
-	{ WV_PRODUCT_PRO2_NOCTUA, "WireView Pro II Noctua Edition" },
+	{ WV_PRODUCT_PRO2,         "WireView Pro II",                WV_FAMILY_PRO2 },
+	{ WV_PRODUCT_PRO2_NOCTUA,  "WireView Pro II Noctua Edition", WV_FAMILY_PRO2 },
+	{ WV_PRODUCT_WV2,          "WireView II",                    WV_FAMILY_WV2 },
+	{ WV_PRODUCT_WV2_PHANTEKS, "WireView II Phanteks Edition",   WV_FAMILY_WV2 },
 };
 
 /* Edition name of a supported device, or NULL if this daemon does not
@@ -263,14 +309,22 @@ static const char *edition_name(uint8_t vendor_id, uint8_t product_id)
 	return NULL;
 }
 
-/* A Thermal Grizzly device of the WireView II family: it answers the same
- * vendor-data query but has a 104-byte sensor frame and its own config,
- * which this daemon does not speak yet. */
-static int is_wireview2(uint8_t vendor_id, uint8_t product_id)
+/* Family of a supported device (WV_FAMILY_PRO2 for anything else). */
+static enum wv_family edition_family(uint8_t vendor_id, uint8_t product_id)
 {
-	return vendor_id == WV_VENDOR_TG &&
-	       (product_id == WV_PRODUCT_WV2 ||
-		product_id == WV_PRODUCT_WV2_PHANTEKS);
+	if (vendor_id == WV_VENDOR_TG)
+		for (size_t i = 0; i < sizeof(wv_editions) / sizeof(wv_editions[0]); i++)
+			if (wv_editions[i].product_id == product_id)
+				return wv_editions[i].family;
+	return WV_FAMILY_PRO2;
+}
+
+/* A Thermal Grizzly product this daemon does not know: it answers the
+ * vendor-data query, so it is a WireView, but its frame and config may
+ * differ. Reported once instead of retried as a failed query. */
+static int is_unsupported_tg(uint8_t vendor_id, uint8_t product_id)
+{
+	return vendor_id == WV_VENDOR_TG && !edition_name(vendor_id, product_id);
 }
 
 /* Device info read once on connect */
@@ -281,6 +335,7 @@ struct device_info {
 	char     build_string[64];
 	uint8_t  vendor_id;       /* WV_VENDOR_TG */
 	uint8_t  product_id;      /* a product listed in wv_editions[] */
+	enum wv_family family;    /* edition_family() of the two */
 	int      valid;
 };
 
@@ -729,8 +784,34 @@ static int open_serial(const char *path)
 	return fd;
 }
 
-/* Read sensor data from the device */
-static int read_sensors(int fd, struct sensor_struct *ss)
+/*
+ * A WireView II frame in the Pro II layout everything else uses: the
+ * reserved temperatures become absent, the tachometer is dropped. The
+ * padding is not carried over: no unit of this family has been seen yet,
+ * so frame_is_sane() cannot count on it being zero as on the Pro II, and
+ * judges these frames by their readings alone.
+ */
+static void frame_from_wv2(const struct sensor_struct_wv2 *w,
+			   struct sensor_struct *ss)
+{
+	memset(ss, 0, sizeof(*ss));
+	ss->ts[0] = w->ts[0];
+	ss->ts[1] = w->ts[1];
+	ss->ts[2] = TS_ABSENT;
+	ss->ts[3] = TS_ABSENT;
+	ss->vdd = w->vdd;
+	ss->fan_duty = w->fan_duty;
+	memcpy(ss->pins, w->pins, sizeof(ss->pins));
+	ss->total_power = w->total_power;
+	ss->total_current = w->total_current;
+	ss->avg_voltage = w->avg_voltage;
+	ss->hpwr_cap = w->hpwr_cap;
+	ss->fault_status = w->fault_status;
+	ss->fault_log = w->fault_log;
+}
+
+/* Read sensor data from the device, in the Pro II layout. */
+static int read_sensors(int fd, enum wv_family family, struct sensor_struct *ss)
 {
 	uint8_t cmd = CMD_READ_SENSOR_VALUES;
 
@@ -739,10 +820,35 @@ static int read_sensors(int fd, struct sensor_struct *ss)
 	if (write(fd, &cmd, 1) != 1)
 		return -1;
 
+	if (family == WV_FAMILY_WV2) {
+		struct sensor_struct_wv2 w;
+
+		if (read_exact(fd, &w, sizeof(w), 1000) < 0)
+			return -1;
+		frame_from_wv2(&w, ss);
+		return 0;
+	}
 	if (read_exact(fd, ss, sizeof(*ss), 1000) < 0)
 		return -1;
 
 	return 0;
+}
+
+/* Bytes of the device's config at its config version, or -1 when this
+ * daemon does not know that layout. */
+static int config_size(const struct device_info *di)
+{
+	if (di->family == WV_FAMILY_WV2)
+		return di->config_version == 0 ? 52 : -1;
+	return di->config_version == 0 ? 72 : di->config_version == 1 ? 74 : 96;
+}
+
+/* A config write must match the WireView II's layout exactly: it has no
+ * older clients that send other sizes, and a Pro II config would land on
+ * the wrong fields. Pro II writes pass as before. */
+static int config_write_fits(const struct device_info *di, int len)
+{
+	return di->family != WV_FAMILY_WV2 || len == config_size(di);
 }
 
 /* The serial protocol has no framing or CRC, so a desynced read corrupts
@@ -896,13 +1002,13 @@ static int write_hwmon(struct wv_device *d, const struct sensor_struct *ss)
 
 /* ---- Device info queries ---- */
 
-/* query_device_info() result for a WireView II (product 7 or 8): known,
- * but not supported. info->vendor_id/product_id say which. */
+/* query_device_info() result for a Thermal Grizzly product this daemon
+ * does not know. info->vendor_id/product_id say which. */
 #define QUERY_UNSUPPORTED (-2)
 
 /* Read the device info into *info. Returns 0 for a supported device,
- * QUERY_UNSUPPORTED for a WireView II, or -1 if the device did not answer
- * or is not a WireView this daemon knows. */
+ * QUERY_UNSUPPORTED for another Thermal Grizzly product, or -1 if the
+ * device did not answer or is not a WireView this daemon knows. */
 static int query_device_info(int serial_fd, struct device_info *info)
 {
 	uint8_t cmd, buf[128];
@@ -920,7 +1026,8 @@ static int query_device_info(int serial_fd, struct device_info *info)
 	di->vendor_id = buf[0];
 	di->product_id = buf[1];
 	if (!edition_name(buf[0], buf[1]))
-		return is_wireview2(buf[0], buf[1]) ? QUERY_UNSUPPORTED : -1;
+		return is_unsupported_tg(buf[0], buf[1]) ? QUERY_UNSUPPORTED : -1;
+	di->family = edition_family(buf[0], buf[1]);
 
 	di->fw_version = buf[2];
 
@@ -1383,14 +1490,13 @@ static void handle_client_request(struct client *c)
 	}
 
 	case WCMD_READ_CONFIG: {
-		int config_size;
+		int size;
 		if (payload_len >= 2)
-			config_size = payload[0] | ((int)payload[1] << 8);
+			size = payload[0] | ((int)payload[1] << 8);
 		else
-			config_size = d->info.config_version == 0 ? 72 :
-				      d->info.config_version == 1 ? 74 : 96;
+			size = config_size(&d->info);
 
-		if (config_size > 512 || config_size < 1) {
+		if (size > 512 || size < 1) {
 			send_response(client_fd, RESP_ERROR, NULL, 0);
 			break;
 		}
@@ -1402,12 +1508,12 @@ static void handle_client_request(struct client *c)
 			send_response(client_fd, RESP_ERROR, NULL, 0);
 			break;
 		}
-		if (read_exact(serial_fd, resp + 1, config_size, 2000) < 0) {
+		if (read_exact(serial_fd, resp + 1, size, 2000) < 0) {
 			send_response(client_fd, RESP_ERROR, NULL, 0);
 			break;
 		}
 		resp[0] = d->info.config_version;
-		send_response(client_fd, RESP_OK, resp, (uint16_t)(1 + config_size));
+		send_response(client_fd, RESP_OK, resp, (uint16_t)(1 + size));
 		break;
 	}
 
@@ -1419,6 +1525,15 @@ static void handle_client_request(struct client *c)
 		/* payload[0] = config_version, payload[1..] = raw config bytes */
 		int data_len = payload_len - 1;
 		uint8_t frame[64];
+
+		if (!config_write_fits(&d->info, data_len)) {
+			wlog("WARN", "%s: config write of %d bytes refused: the %s takes %d",
+			     d->tag, data_len, edition_name(d->info.vendor_id,
+							    d->info.product_id),
+			     config_size(&d->info));
+			send_response(client_fd, RESP_ERROR, NULL, 0);
+			break;
+		}
 		frame[0] = CMD_WRITE_CONFIG;
 
 		tcflush(serial_fd, TCIFLUSH);
@@ -1443,6 +1558,12 @@ static void handle_client_request(struct client *c)
 
 	case WCMD_SCREEN_CMD: {
 		if (payload_len < 1) {
+			send_response(client_fd, RESP_ERROR, NULL, 0);
+			break;
+		}
+		if (d->info.family == WV_FAMILY_WV2) {
+			wlog("WARN", "%s: screen command refused: the %s has no screen",
+			     d->tag, edition_name(d->info.vendor_id, d->info.product_id));
 			send_response(client_fd, RESP_ERROR, NULL, 0);
 			break;
 		}
@@ -2533,6 +2654,11 @@ static int relay_screen(struct wv_device *d, uint8_t cmd)
 {
 	if (serial_suspended(d))
 		return 0;
+	if (d->info.family == WV_FAMILY_WV2) {
+		wlog("WARN", "%s: screen command refused: the %s has no screen",
+		     d->tag, edition_name(d->info.vendor_id, d->info.product_id));
+		return 0;
+	}
 	uint8_t c[2] = { CMD_SCREEN_CHANGE, cmd };
 	tcflush(d->serial_fd, TCIFLUSH);
 	return write(d->serial_fd, c, 2) == 2;
@@ -2558,7 +2684,7 @@ static int relay_clear_faults(struct wv_device *d, uint16_t status, uint16_t log
 }
 static int relay_write_config(struct wv_device *d, const uint8_t *data, int data_len)
 {
-	if (serial_suspended(d))
+	if (serial_suspended(d) || !config_write_fits(&d->info, data_len))
 		return 0;
 	uint8_t frame[64];
 	frame[0] = CMD_WRITE_CONFIG;
@@ -2580,9 +2706,11 @@ static int relay_read_config(struct wv_device *d, uint8_t *cfg, uint8_t *version
 {
 	if (serial_suspended(d))
 		return -1;
-	int size = d->info.config_version == 0 ? 72 :
-		   d->info.config_version == 1 ? 74 : 96;
+	int size = config_size(&d->info);
 	uint8_t cmd = CMD_READ_CONFIG;
+
+	if (size < 0)
+		return -1;
 	tcflush(d->serial_fd, TCIFLUSH);
 	if (write(d->serial_fd, &cmd, 1) != 1)
 		return -1;
@@ -2947,9 +3075,9 @@ static void http_handle(int http_fd)
 
 /*
  * A port that was probed and did not become a device: when to try it again,
- * and whether it holds a WireView II, which is reported once and not probed
- * again until it goes away (leaves the scan, or another USB serial shows up
- * on the same path).
+ * and whether it holds an unsupported Thermal Grizzly product, which is
+ * reported once and not probed again until it goes away (leaves the scan,
+ * or another USB serial shows up on the same path).
  */
 struct probe_memo {
 	char tty[256];
@@ -3004,7 +3132,7 @@ static void unsupported_forget(const char *tty)
 		memset(m, 0, sizeof(*m));
 }
 
-/* Was the device at path already reported as an unsupported WireView II? */
+/* Was the device at path already reported as an unsupported product? */
 static int unsupported_known(const char *path)
 {
 	struct probe_memo *m = memo_find(path);
@@ -3012,7 +3140,8 @@ static int unsupported_known(const char *path)
 	return m && m->unsupported;
 }
 
-/* Report the WireView II at path once, until the device there changes. */
+/* Report the unsupported product at path once, until the device there
+ * changes. */
 static void unsupported_report(const char *path, const char *usb_serial,
 			       uint8_t product_id)
 {
@@ -3020,9 +3149,9 @@ static void unsupported_report(const char *path, const char *usb_serial,
 
 	if (m->unsupported && m->product == product_id)
 		return;
-	fprintf(stderr, "wireviewd: %s: WireView II (product %u) is not supported yet\n",
+	fprintf(stderr, "wireviewd: %s: Thermal Grizzly product %u is not supported\n",
 		path, product_id);
-	wlog("WARN", "%s: WireView II (product %u) is not supported yet", path, product_id);
+	wlog("WARN", "%s: Thermal Grizzly product %u is not supported", path, product_id);
 	m->unsupported = 1;
 	m->product = product_id;
 }
@@ -3568,7 +3697,7 @@ static int poll_device(struct wv_device *d, int interval_ms)
 	serial_set_exclusive(d->serial_fd, 1);
 
 	struct sensor_struct ss;
-	if (read_sensors(d->serial_fd, &ss) < 0) {
+	if (read_sensors(d->serial_fd, d->info.family, &ss) < 0) {
 		fprintf(stderr, "wireviewd: %s: read failed, reconnecting\n", d->tag);
 		device_disconnect(d);
 		return -1;

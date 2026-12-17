@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * wireview_hwmon - Virtual hwmon driver for WireView Pro II
+ * wireview_hwmon - Virtual hwmon driver for Thermal Grizzly WireView devices
  *
- * Exposes GPU power monitoring data from the WireView Pro II USB device
- * through the Linux hwmon subsystem.
+ * Exposes GPU power monitoring data from the WireView Pro II and WireView II
+ * USB devices (every edition) through the Linux hwmon subsystem. The daemon
+ * sends every device in the same layout; a WireView II has no external
+ * temperature sensors, so temp3 and temp4 read ENODATA for one.
  *
  * A userspace daemon (wireviewd) reads sensor data from the device over
  * serial and writes it to /dev/wireview-hwmon as a packed binary struct.
@@ -814,4 +816,4 @@ module_exit(wireview_exit);
 MODULE_LICENSE("GPL");
 MODULE_VERSION(WIREVIEW_PKG_VERSION);
 MODULE_AUTHOR("WireView Linux Project");
-MODULE_DESCRIPTION("Virtual hwmon driver for WireView Pro II power monitor");
+MODULE_DESCRIPTION("Virtual hwmon driver for Thermal Grizzly WireView power monitors");

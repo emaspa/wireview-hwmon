@@ -13,10 +13,11 @@ the LAN listener on 127.0.0.1 and a free port, and wireviewctl reads a fake
 hwmon sysfs directory through $WIREVIEW_HWMON_PATH.
 
 The main run drives a WireView Pro II (product 5). The same build then
-serves a Noctua Edition (product 6), which must be reported as such, and
-a WireView II (product 7), which must be refused. A last run scans a fake
-/sys tree with three ports at once (a WireView II, a Noctua Edition and a
-Pro II): both supported devices are driven side by side, each addressed
+serves a Noctua Edition (product 6), which must be reported as such, a
+WireView II Phanteks Edition (product 8), with its own frame and config,
+and an unknown product (9), which must be refused. A last run scans a fake
+/sys tree with three ports at once (an unknown product, a Noctua Edition
+and a Pro II): both supported devices are driven side by side, each addressed
 on its own over the socket, wireviewctl and HTTP, with stable indexes.
 
 Environment: CC (default cc), SAN_FLAGS (extra compiler flags, e.g. ASan),
@@ -55,6 +56,7 @@ WIREVIEW_MAGIC = 0x57565032
 # appended, so every v2 offset holds in both.
 FRAME_SIZE = {2: 148, 3: 156}
 OFF_VOLTAGE, OFF_CURRENT, OFF_VDD, OFF_ENERGY = 8, 32, 136, 148
+OFF_TEMP = 64
 
 WCMD_GET_DEVICE_INFO = 0x01
 WCMD_READ_CONFIG = 0x03
@@ -670,9 +672,13 @@ def start_edition(tmp, product_id, listen, name, port=None):
     with open(os.path.join(tmp, "config"), "w") as f:
         f.write(f"remote_enabled=1\nbind=127.0.0.1\nport={port}\n"
                 if listen else "remote_enabled=0\n")
+    pack = fd.pack_sensors_wv2 if product_id in fd.WV2_PRODUCTS else \
+        fd.pack_sensors
     dev = fd.FakeWireView(fw_version=FW_VERSION, uid=UID, build=BUILD,
                           product_id=product_id,
-                          sensors=fd.pack_sensors(pins=PINS))
+                          sensors=pack(pins=PINS, fan=0, tach=1500)
+                          if product_id in fd.WV2_PRODUCTS
+                          else pack(pins=PINS))
     dev.start()
     out = open(os.path.join(tmp, name), "w")
     daemon = subprocess.Popen(
@@ -741,44 +747,181 @@ def run_noctua(tmp):
 
 
 def run_wireview2(tmp):
-    """A WireView II (product 7) is refused with one clear message and is
-    not probed again while it stays plugged in; nothing reaches hwmon."""
+    """The WireView II Phanteks Edition (product 8): its 104-byte frame
+    reaches hwmon in the same layout as a Pro II's, with the reserved
+    temperatures absent; its 52-byte config reads and writes; screen
+    commands, which it has no screen for, never reach it."""
     sock = os.path.join(tmp, "wireviewd.sock")
-    msg = "WireView II (product 7) is not supported yet"
-    daemon, dev, hwmon, out, _ = start_edition(tmp, 7, False,
-                                               "daemon7.out")
+    name = "WireView II Phanteks Edition"
+    daemon, dev, hwmon, out, port = start_edition(tmp, 8, True,
+                                                  "daemon8.out")
+    try:
+        if not check(wait_until(lambda: (os.path.exists(sock) and
+                                         hwmon.size() >= 3 * 156) or
+                                daemon.poll() is not None, 10) and
+                     daemon.poll() is None,
+                     "Phanteks Edition (EF08): daemon connects and writes "
+                     "hwmon frames"):
+            return
+        frames, err = read_frames(hwmon.data())
+        f = frames[-1] if frames else bytes(156)
+        mv = struct.unpack_from("<6i", f, OFF_VOLTAGE)
+        ma = struct.unpack_from("<6i", f, OFF_CURRENT)
+        temps = struct.unpack_from("<4i", f, OFF_TEMP)
+        vdd, fan = struct.unpack_from("<iB", f, OFF_VDD)
+        check(not err and mv == tuple(p[0] for p in PINS) and
+              ma == tuple(p[1] for p in PINS),
+              "Phanteks Edition: the pins come from offset 16, past the "
+              "tachometer", f"{err} {mv} {ma}")
+        check(temps == (35500, 40000, -2**31, -2**31) and vdd == 3300 and
+              fan == 0,
+              "Phanteks Edition: two onboard temperatures, the reserved "
+              "two absent, Vdd and duty in place", f"{temps} {vdd} {fan}")
+
+        status, data = request(sock, WCMD_GET_DEVICE_INFO)
+        check(status == RESP_OK and data[1] == 0 and
+              data[14:] == BUILD + b"\0\xef\x08",
+              "Phanteks Edition: GET_DEVICE_INFO config v0, ends with EF 08",
+              f"{status} {data!r}")
+        r = ctl(tmp, "info")
+        check(r.returncode == 0 and f"\nedition: {name}" in r.stdout,
+              "Phanteks Edition: wireviewctl info names the edition",
+              r.stdout + r.stderr)
+
+        status, _, body = http_get(port, "/sensors")
+        doc = json.loads(body) if status == 200 else {}
+        d = (doc.get("devices") or [{}])[0]
+        check(d.get("hwRev") == "EF08" and d.get("name") == name and
+              d.get("tempInC") == 35.5 and d.get("tempOutC") == 40.0 and
+              d.get("ext1C") == -100.0 and d.get("ext2C") == -100.0,
+              "Phanteks Edition: GET /sensors names it, external "
+              "temperatures -100", body[:400])
+        _, _, body = http_get(port, "/metrics")
+        samples, bad = parse_metrics(body)
+        temp_sensors = sorted(dict(lab).get("sensor", "")
+                              for n, lab in samples
+                              if n == "wireview_temperature_celsius")
+        check(not bad and
+              metric(samples, "wireview_firmware_info", device=UID_HEX,
+                     version=str(FW_VERSION), build=BUILD.decode(),
+                     product="EF08", edition=name) == 1 and
+              len(temp_sensors) == 2,
+              "Phanteks Edition: /metrics has product EF08, two "
+              "temperatures", f"bad {bad[:3]} temps {temp_sensors}")
+
+        # Config: 52 bytes, version 0, both ways.
+        status, data = request(sock, WCMD_READ_CONFIG)
+        check(status == RESP_OK and data == bytes([0]) + bytes(dev.config) and
+              len(data) == 53,
+              "Phanteks Edition: READ_CONFIG returns the 52-byte v0 config",
+              f"{status} {len(data or b'')}")
+        new = config_pattern(52, 0, 29)
+        status, _ = request(sock, WCMD_WRITE_CONFIG, bytes([0]) + new)
+        check(status == RESP_OK and
+              dev.wait_for(lambda: bytes(dev.config) == new) and
+              dev.writes_of(fd.CMD_WRITE_CONFIG) == [bytes([0]) + new],
+              "Phanteks Edition: a 52-byte config write goes out as one "
+              "frame and lands byte-exact", f"status {status}")
+        new2 = config_pattern(52, 0, 31)
+        path = os.path.join(tmp, "config8.hex")
+        with open(path, "w") as f:
+            f.write(new2.hex() + "\n")
+        r = ctl(tmp, "write-config", path)
+        check(r.returncode == 0 and
+              "config written (52 bytes, version 0)" in r.stdout and
+              dev.wait_for(lambda: bytes(dev.config) == new2),
+              "Phanteks Edition: wireviewctl write-config takes a 52-byte "
+              "config", r.stdout + r.stderr)
+        status, _ = request(sock, WCMD_WRITE_CONFIG,
+                            bytes([2]) + config_pattern(96, 2, 7))
+        check(status == RESP_ERROR and bytes(dev.config) == new2 and
+              len(dev.writes_of(fd.CMD_WRITE_CONFIG)) == 2,
+              "Phanteks Edition: a Pro II config is refused, nothing sent",
+              f"status {status}")
+
+        # No screen: refused on the socket, by wireviewctl and over HTTP.
+        status, _ = request(sock, WCMD_SCREEN_CMD, b"\x01")
+        check(status == RESP_ERROR,
+              "Phanteks Edition: SCREEN_CMD is refused", str(status))
+        r = ctl(tmp, "screen", "main")
+        check(r.returncode == 1 and
+              f"the {name} has no screen" in r.stderr,
+              "Phanteks Edition: wireviewctl screen says it has no screen",
+              r.stdout + r.stderr)
+        r = ctl(tmp, "--host", f"127.0.0.1:{port}", "--secret", SECRET,
+                "screen", "main")
+        check(r.returncode != 0,
+              "Phanteks Edition: a screen command over HTTP fails",
+              r.stdout + r.stderr)
+        check(not dev.writes_of(fd.CMD_SCREEN_CHANGE) and not dev.unknown,
+              "Phanteks Edition: no screen byte ever reached the device",
+              f"unknown {dev.unknown}")
+    finally:
+        stop_daemon(daemon, "Phanteks Edition daemon")
+        out.close()
+        hwmon.stop()
+    log = open(os.path.join(tmp, "daemon8.out")).read()
+    check(f"wireviewd: {name} (EF08), FW v{FW_VERSION}, config v0" in log,
+          "Phanteks Edition: the connect line names the edition", log[-400:])
+
+    # Without the daemon: wireviewctl --serial reads the 104-byte frame.
+    try:
+        r = ctl(tmp, f"--serial={dev.path}", "sensors", "--json")
+        try:
+            d = (json.loads(r.stdout).get("devices") or [{}])[0]
+        except ValueError:
+            d = {}
+        check(r.returncode == 0 and d.get("name") == name and
+              d.get("hwRev") == "EF08" and d.get("tempInC") == 35.5 and
+              d.get("ext1C") == -100.0 and
+              d.get("pinVoltage") == [p[0] / 1000 for p in PINS] and
+              d.get("pinCurrent") == [p[1] / 1000 for p in PINS],
+              "Phanteks Edition: wireviewctl --serial reads its frame",
+              r.stdout + r.stderr)
+    finally:
+        dev.stop()
+
+
+def run_unknown_product(tmp):
+    """A Thermal Grizzly product this build does not know (product 9) is
+    refused with one clear message and is not probed again while it stays
+    plugged in; nothing reaches hwmon."""
+    sock = os.path.join(tmp, "wireviewd.sock")
+    msg = "Thermal Grizzly product 9 is not supported"
+    daemon, dev, hwmon, out, _ = start_edition(tmp, 9, False,
+                                               "daemon9.out")
     try:
         # The daemon rescans every 3 s: give it two rescans.
         check(wait_until(lambda: dev.vendor_queries >= 1 or
                          daemon.poll() is not None, 6) and
               daemon.poll() is None,
-              "WireView II: daemon keeps running",
+              "unknown product: daemon keeps running",
               f"{dev.vendor_queries} vendor-data queries")
         time.sleep(7)
         check(dev.vendor_queries == 1 and daemon.poll() is None,
-              "WireView II: probed once, not again on the rescans",
+              "unknown product: probed once, not again on the rescans",
               f"{dev.vendor_queries} vendor-data queries")
         status, _ = request(sock, WCMD_GET_DEVICE_INFO)
         check(status == RESP_NOT_CONNECTED,
-              "WireView II: GET_DEVICE_INFO gets status 2", str(status))
+              "unknown product: GET_DEVICE_INFO gets status 2", str(status))
         status, data = request(sock, WCMD_RELOAD_CONFIG)
         check(status == RESP_OK and data == b"listener off",
               "with no device attached, RELOAD_CONFIG still answers "
               "'listener off'", f"{status} {data!r}")
     finally:
-        stop_daemon(daemon, "WireView II daemon")
+        stop_daemon(daemon, "unknown product daemon")
         out.close()
         dev.stop()
         hwmon.stop()
-    log = open(os.path.join(tmp, "daemon7.out")).read()
+    log = open(os.path.join(tmp, "daemon9.out")).read()
     check(log.count(msg) == 1 and log.count("wireviewd: using ") == 1 and
           "device info query failed" not in log,
-          "WireView II: one 'not supported yet' line across the rescans",
+          "unknown product: one 'not supported' line across the rescans",
           log[-600:])
     check(audit_log(tmp).count(msg) == 1,
-          "WireView II: the audit log has it once too")
+          "unknown product: the audit log has it once too")
     check(hwmon.size() == 0 and dev.polls == 0 and not dev.writes,
-          "WireView II: no sensor read, no frame written to hwmon",
+          "unknown product: no sensor read, no frame written to hwmon",
           f"{hwmon.size()} hwmon bytes, {dev.polls} polls")
 
 # ---- several devices at once, found by scanning a fake /sys ----
@@ -861,15 +1004,16 @@ def run_multi(tmp):
     with open(secret_file, "w") as f:
         f.write(SECRET + "\n")
 
-    wv2 = fd.FakeWireView(product_id=7, uid=bytes(range(0x50, 0x5C)))
+    unk = fd.FakeWireView(product_id=9, uid=bytes(range(0x50, 0x5C)))
     devA = fd.FakeWireView(fw_version=FW_VERSION, uid=UID_A, build=b"A build",
                            product_id=6, sensors=fd.pack_sensors(pins=PINS_A))
     devB = fd.FakeWireView(fw_version=FW_VERSION, uid=UID_B, build=b"B build",
                            product_id=5, sensors=fd.pack_sensors(pins=PINS_B))
-    for d in (wv2, devA, devB):
+    for d in (unk, devA, devB):
         d.start()
-    # The WireView II on the first port: it must not keep the others out.
-    fake_port(tmp, 0, "3-2", "0WV2SERIAL0", wv2.path)
+    # An unknown Thermal Grizzly product on the first port: it must not
+    # keep the others out.
+    fake_port(tmp, 0, "3-2", "0UNKSERIAL0", unk.path)
     fake_port(tmp, 1, "3-4", SERIAL_A, devA.path)
     fake_port(tmp, 2, "3-6", SERIAL_B, devB.path)
 
@@ -913,7 +1057,8 @@ exit 74
             return st == RESP_OK and len(recs) == 2 and \
                 all(r["state"] == 0 for r in recs)
         check(wait_until(both_up, 15),
-              "multi: the scan brings up both WireViews behind a WireView II")
+              "multi: the scan brings up both WireViews behind an unknown "
+              "product")
         st, recs = list_devices(c)
         check(st == RESP_OK and recs and recs[0]["format"] == 1 and
               recs[0]["size"] == 160, "multi: LIST_DEVICES format 1, "
@@ -931,9 +1076,9 @@ exit 74
               not b.get("flags", 0) & 1 and b.get("serial") == SERIAL_B and
               b.get("usb") == "3-6",
               "multi: second device: index 1, USB port 3-6", str(b))
-        check(wv2.vendor_queries == 1 and wv2.polls == 0,
-              "multi: the WireView II was probed once and never polled",
-              f"{wv2.vendor_queries} queries, {wv2.polls} polls")
+        check(unk.vendor_queries == 1 and unk.polls == 0,
+              "multi: the unknown product was probed once and never polled",
+              f"{unk.vendor_queries} queries, {unk.polls} polls")
         state = open(os.path.join(tmp, "state", "devices")).read()
         check(f"\n0 {UID_A_HEX} {SERIAL_A}\n" in state and
               f"\n1 {UID_B_HEX} {SERIAL_B}\n" in state,
@@ -1166,12 +1311,12 @@ exit 74
     finally:
         stop_daemon(daemon, "multi daemon (restart)")
         out.close()
-        for d in (wv2, devA, devB):
+        for d in (unk, devA, devB):
             d.stop()
         hwmon.stop()
     log = open(os.path.join(tmp, "daemon_multi.out")).read()
-    check(log.count("WireView II (product 7) is not supported yet") == 1,
-          "multi: the WireView II is reported once", log[-400:])
+    check(log.count("Thermal Grizzly product 9 is not supported") == 1,
+          "multi: the unknown product is reported once", log[-400:])
 
 
 # ---- wireviewctl --serial: no daemon, no module ----
@@ -2024,7 +2169,7 @@ def main():
                   "checks will fail")
         build(tmp, group or NO_GROUP)
         check_fake_reassembly()
-        for step in (run, run_noctua, run_wireview2, run_reload,
+        for step in (run, run_noctua, run_wireview2, run_unknown_product, run_reload,
                      run_listener_retry, run_no_hwmon, run_unprivileged,
                      run_multi, run_serial):
             try:

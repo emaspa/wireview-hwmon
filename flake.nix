@@ -1,5 +1,5 @@
 {
-  description = "Linux hwmon driver, daemon and CLI for the Thermal Grizzly WireView Pro II";
+  description = "Linux hwmon driver, daemon and CLI for the Thermal Grizzly WireView Pro II and WireView II";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 

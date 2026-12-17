@@ -6,7 +6,7 @@
   Installed to /etc/avahi/services/wireview.service; avahi-daemon picks it up.
 -->
 <service-group>
-  <name replace-wildcards="yes">WireView Pro II on %h</name>
+  <name replace-wildcards="yes">WireView on %h</name>
   <service>
     <type>_wireview._tcp</type>
     <port>9876</port>

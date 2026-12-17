@@ -21,7 +21,7 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = "hwmon driver for the Thermal Grizzly WireView Pro II";
+    description = "hwmon driver for the Thermal Grizzly WireView Pro II and WireView II";
     homepage = "https://github.com/emaspa/wireview-hwmon";
     license = lib.licenses.gpl2Only;
     platforms = lib.platforms.linux;

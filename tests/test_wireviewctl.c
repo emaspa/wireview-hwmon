@@ -1450,8 +1450,15 @@ static void test_parse_device_info(void)
 
 	CHECK_EQ_STR(edition_name(0xEF, 5), "WireView Pro II");
 	CHECK_EQ_STR(edition_name(0xEF, 6), "WireView Pro II Noctua Edition");
-	CHECK(edition_name(0xEF, 7) == NULL);
+	CHECK_EQ_STR(edition_name(0xEF, 7), "WireView II");
+	CHECK_EQ_STR(edition_name(0xEF, 8), "WireView II Phanteks Edition");
+	CHECK(edition_name(0xEF, 9) == NULL);
 	CHECK(edition_name(0xEE, 5) == NULL);
+	CHECK(is_wv2(0xEF, 7));
+	CHECK(is_wv2(0xEF, 8));
+	CHECK(!is_wv2(0xEF, 5));
+	CHECK(!is_wv2(0xEF, 6));
+	CHECK(!is_wv2(0xEE, 8));
 }
 
 /* info, sensors --json and the snapshot name against a fake daemon, new
@@ -1512,13 +1519,23 @@ static void test_device_edition(void)
 	fake_daemon_stop(pid);
 
 	/* A product this tool does not know: the id, no edition name. */
-	n = devinfo_reply(buf, "b", 0xEF, 7);
+	n = devinfo_reply(buf, "b", 0xEF, 9);
 	pid = fake_daemon_start(RESP_OK, buf, n);
 	CAPTURE(out, rc = cmd_info());
-	CHECK(strstr(out, "product: EF07\nedition: unknown\n") != NULL);
+	CHECK(strstr(out, "product: EF09\nedition: unknown\n") != NULL);
 	CHECK_EQ_INT(read_local(&s), 0);
 	CHECK_EQ_STR(s.name, "WireView Pro II");
-	CHECK_EQ_STR(s.hwrev, "EF07");
+	CHECK_EQ_STR(s.hwrev, "EF09");
+	fake_daemon_stop(pid);
+
+	/* The WireView II Phanteks Edition. */
+	n = devinfo_reply(buf, "b", 0xEF, 8);
+	pid = fake_daemon_start(RESP_OK, buf, n);
+	CAPTURE(out, rc = cmd_info());
+	CHECK(strstr(out, "product: EF08\nedition: WireView II Phanteks Edition\n") != NULL);
+	CHECK_EQ_INT(read_local(&s), 0);
+	CHECK_EQ_STR(s.name, "WireView II Phanteks Edition");
+	CHECK_EQ_STR(s.hwrev, "EF08");
 	fake_daemon_stop(pid);
 
 	/* Today's daemon: nothing after the build string. */
@@ -1814,12 +1831,20 @@ static void test_flash_check(void)
 	CHECK(strstr(out, "warning: the image build string") == NULL);
 
 	/* Wrong product names both. */
-	dev = mk_device(0xEF, 7, 5, "TG-WV-PRO2-FW_20260706_1047");
+	dev = mk_device(0xEF, 9, 5, "TG-WV-PRO2-FW_20260706_1047");
 	QUIET(CAPTURE(out, rc = flash_check(&img, 0, &dev, 0)));
 	CHECK_EQ_INT(rc, 1);
-	CHECK(strstr(out, "device:  unknown edition (EF07)") != NULL);
-	CHECK(strstr(out, "verdict: wrong product: the image is for EF05, the device (EF07) "
-		      "takes EF07\n") != NULL);
+	CHECK(strstr(out, "device:  unknown edition (EF09)") != NULL);
+	CHECK(strstr(out, "verdict: wrong product: the image is for EF05, the device (EF09) "
+		      "takes EF09\n") != NULL);
+
+	/* The WireView II family takes no Pro II image. */
+	dev = mk_device(0xEF, 8, 5, "TG-WV-PRO2-FW_20260706_1047");
+	QUIET(CAPTURE(out, rc = flash_check(&img, 0, &dev, 0)));
+	CHECK_EQ_INT(rc, 1);
+	CHECK(strstr(out, "device:  WireView II Phanteks Edition (EF08)") != NULL);
+	CHECK(strstr(out, "verdict: wrong product: the image is for EF05, the device (EF08) "
+		      "takes EF08\n") != NULL);
 
 	/* Noctua Edition, an image from before its support. */
 	dev = mk_device(0xEF, 6, 5, "TG-WV-PRO2-FW_20260902_0741");

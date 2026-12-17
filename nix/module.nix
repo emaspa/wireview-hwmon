@@ -8,7 +8,7 @@ let
 in
 {
   options.services.wireview-hwmon = {
-    enable = lib.mkEnableOption "the WireView Pro II hwmon driver and the wireviewd daemon";
+    enable = lib.mkEnableOption "the WireView hwmon driver and the wireviewd daemon";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -51,7 +51,7 @@ in
 
     # Same unit as the distro packages.
     systemd.services.wireviewd = {
-      description = "WireView Pro II hwmon daemon";
+      description = "WireView hwmon daemon";
       after = [ "local-fs.target" "systemd-modules-load.service" ];
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {

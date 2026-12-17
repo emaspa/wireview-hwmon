@@ -4,7 +4,7 @@ Name:           wireview-hwmon
 # Must match the top-level VERSION file ("make check-version").
 Version:        1.9.0
 Release:        1%{?dist}
-Summary:        WireView Pro II hwmon daemon, CLI and DKMS kernel module
+Summary:        WireView Pro II and WireView II hwmon daemon, CLI and DKMS kernel module
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/emaspa/wireview-hwmon
@@ -23,13 +23,13 @@ Obsoletes:      %{name}-firmware < 1.7.1
 Provides:       %{name}-firmware = %{version}-%{release}
 
 %description
-Userspace daemon and CLI tool for the Thermal Grizzly WireView Pro II GPU power
-monitor. The daemon reads the device over USB serial and feeds sensor data to
+Userspace daemon and CLI tool for the Thermal Grizzly WireView Pro II and
+WireView II GPU power monitors. The daemon reads the device over USB serial and feeds sensor data to
 the wireview_hwmon kernel module. Includes wireviewd (daemon), wireviewctl
 (CLI), a systemd service and udev rules.
 
 %package dkms
-Summary:        WireView Pro II hwmon kernel module (DKMS)
+Summary:        WireView Pro II and WireView II hwmon kernel module (DKMS)
 License:        GPL-2.0-only
 BuildArch:      noarch
 Requires:       dkms
@@ -40,8 +40,8 @@ Requires:       (kernel-devel or kernel-headers)
 Supplements:    %{name}
 
 %description dkms
-Linux hwmon kernel module for the Thermal Grizzly WireView Pro II GPU power
-monitor, exposing voltage, current, power and temperature through
+Linux hwmon kernel module for the Thermal Grizzly WireView Pro II and
+WireView II GPU power monitors, exposing voltage, current, power and temperature through
 /sys/class/hwmon/. Built and rebuilt automatically via DKMS.
 
 %prep

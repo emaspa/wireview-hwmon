@@ -40,7 +40,7 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = "Daemon and CLI for the Thermal Grizzly WireView Pro II";
+    description = "Daemon and CLI for the Thermal Grizzly WireView Pro II and WireView II";
     homepage = "https://github.com/emaspa/wireview-hwmon";
     # The tools are GPL-3.0-or-later; the bundled firmware image is Thermal Grizzly's,
     # redistributed unmodified (firmware/README.md).

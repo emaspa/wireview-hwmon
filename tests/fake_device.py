@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Fake Thermal Grizzly WireView Pro II on a pseudo-terminal.
+"""Fake Thermal Grizzly WireView on a pseudo-terminal.
 
 Any edition: product_id 5 is the WireView Pro II (the default), 6 the
-Noctua Edition, which speaks the same protocol. Products 7 and 8 (the
-WireView II family) answer the vendor-data query the same way, so the
-fake can stand in for one to check that wireviewd refuses it; the rest
-of its protocol differs and is not modelled.
+Noctua Edition, which speaks the same protocol. Products 7 and 8 are the
+WireView II and its Phanteks Edition: the same commands, but a 104-byte
+sensor frame with a fan tachometer (pack_sensors_wv2), a 52-byte config
+(version 0, the only one) and no screen, so CMD_SCREEN_CHANGE is an
+unknown command to them. Another product id answers the vendor-data query
+like a WireView and nothing else is modelled for it.
 
 Speaks the device's serial protocol closely enough for wireviewd: one
 command byte in, a fixed-size little-endian struct out (layouts as
@@ -74,6 +76,13 @@ SENSOR_FMT = "<4hHBB" + "hHII" * 6 + "IIHBBHH"
 SENSOR_SIZE = struct.calcsize(SENSOR_FMT)
 assert SENSOR_SIZE == 100
 
+# The WireView II family's SensorStruct (Pack=4): as above, with a fan
+# tachometer u16 and 2 bytes of padding after pad1.
+SENSOR_WV2_FMT = "<4hHBBHH" + "hHII" * 6 + "IIHBBHH"
+SENSOR_WV2_SIZE = struct.calcsize(SENSOR_WV2_FMT)
+assert SENSOR_WV2_SIZE == 104
+WV2_PRODUCTS = (7, 8)
+
 VENDOR_TG = 0xEF            # VendorDataStruct byte 0, checked by wireviewd
 # VendorDataStruct byte 1 and the product name each product reports in its
 # BuildStruct (wireviewd reads the id, not the name).
@@ -85,6 +94,7 @@ PRODUCT_NAMES = {
 }
 BUILD_SIZE = 68             # VendorData(3) + ProductName(32) + BuildInfo(32) + len(1)
 CONFIG_SIZE = {0: 72, 1: 74, 2: 96}
+CONFIG_SIZE_WV2 = {0: 52}   # DeviceConfigStructV0 of the WireView II
 CONFIG_CHUNK = 62           # data bytes per WRITE_CONFIG frame
 
 
@@ -105,11 +115,26 @@ def pack_sensors(ts=(355, 400, 2001, 2001), vdd=3300, fan=42, pad1=0,
     return struct.pack(SENSOR_FMT, *fields)
 
 
+def pack_sensors_wv2(ts=(355, 400, -100, -100), vdd=3300, fan=0, tach=0,
+                     pad1=0, pins=((12000, 8000),) * 6, hpwr_cap=0, pad2=0,
+                     fault_status=0, fault_log=0):
+    """Build a raw WireView II SensorStruct, as pack_sensors()."""
+    pro2 = struct.unpack(SENSOR_FMT, pack_sensors(
+        ts=ts, vdd=vdd, fan=fan, pad1=pad1, pins=pins, hpwr_cap=hpwr_cap,
+        pad2=pad2, fault_status=fault_status, fault_log=fault_log))
+    fields = list(pro2[:7]) + [tach, 0] + list(pro2[7:])
+    return struct.pack(SENSOR_WV2_FMT, *fields)
+
+
 class FakeWireView:
     def __init__(self, fw_version=7, uid=bytes(range(1, 13)),
                  product=None, build=b"FAKE build 1.0",
-                 config_version=2, sensors=None, product_id=5,
+                 config_version=None, sensors=None, product_id=5,
                  vendor_id=VENDOR_TG):
+        self.wv2 = product_id in WV2_PRODUCTS
+        if config_version is None:
+            config_version = 0 if self.wv2 else 2
+        sizes = CONFIG_SIZE_WV2 if self.wv2 else CONFIG_SIZE
         self.fw_version = fw_version
         self.uid = uid
         self.vendor_id = vendor_id
@@ -119,11 +144,12 @@ class FakeWireView:
             PRODUCT_NAMES.get(product_id, b"")
         self.build = build
         self.config_version = config_version
-        self.config = bytearray(CONFIG_SIZE[config_version])
+        self.config = bytearray(sizes[config_version])
         self.config[2] = config_version     # ConfigStruct Version field
-        self.sensors = sensors if sensors is not None else pack_sensors()
-        self.corrupt_frame = pack_sensors(vdd=4321, fan=105, pad1=122,
-                                          fault_status=0x0607)
+        pack = pack_sensors_wv2 if self.wv2 else pack_sensors
+        self.sensors = sensors if sensors is not None else pack()
+        self.corrupt_frame = pack(vdd=4321, fan=105, pad1=122,
+                                  fault_status=0x0607)
         self.polls = 0              # sensor reads answered
         self.vendor_queries = 0     # READ_VENDOR_DATA answered
         self.corrupt_sent = 0
@@ -260,6 +286,8 @@ class FakeWireView:
         min(62, size - offset) data bytes. That does not depend on how
         the bytes happen to be split across read() calls."""
         cmd = rx[0]
+        if cmd == CMD_SCREEN_CHANGE and self.wv2:
+            return 0        # no screen on the WireView II family
         if cmd in WRITE_LEN:
             return WRITE_LEN[cmd]
         if cmd != CMD_WRITE_CONFIG:
@@ -333,7 +361,7 @@ def main():
     ap.add_argument("--build", default="FAKE build 1.0", help="build string")
     ap.add_argument("--product", type=int, default=5,
                     help="product id: 5 Pro II, 6 Noctua Edition, "
-                    "7/8 WireView II (refused by wireviewd)")
+                    "7 WireView II, 8 WireView II Phanteks Edition")
     ap.add_argument("--name", help="BuildStruct product name "
                     "(default: the product id's)")
     args = ap.parse_args()

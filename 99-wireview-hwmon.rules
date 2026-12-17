@@ -1,4 +1,4 @@
-# WireView Pro II udev rules
+# WireView udev rules (WireView Pro II and WireView II)
 #
 # The uaccess tag gives the user logged in at the local seat an ACL on the
 # device node. systemd applies it on hotplug from 73-seat-late.rules, which

@@ -1,5 +1,5 @@
 [Unit]
-Description=WireView Pro II hwmon daemon
+Description=WireView hwmon daemon
 After=local-fs.target
 
 [Service]

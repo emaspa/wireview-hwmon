@@ -274,23 +274,40 @@ static int sock_command(uint8_t cmd, const void *payload, uint16_t payload_len,
 /* ---------- Device identity (edition) ---------- */
 
 /* The device's vendor and product id (upstream's hardware revision, "EF05"
- * as /sensors writes it). One vendor so far, and two products this tool
- * knows. */
+ * as /sensors writes it). One vendor so far, and four products this tool
+ * knows: two of the Pro II family and two of the WireView II family, which
+ * has its own sensor frame and config layout and no screen. */
 #define WV_VENDOR_TG       0xEF
 #define WV_PRODUCT_PRO2    0x05
 #define WV_PRODUCT_NOCTUA  0x06
+#define WV_PRODUCT_WV2     0x07
+#define WV_PRODUCT_WV2_PH  0x08
 
 /* What the fallbacks call a device whose edition is not known. */
 #define WV_DEFAULT_NAME "WireView Pro II"
 
 static const char *edition_name(uint8_t vendor, uint8_t product)
 {
-	if (vendor == WV_VENDOR_TG && product == WV_PRODUCT_PRO2)
-		return "WireView Pro II";
-	if (vendor == WV_VENDOR_TG && product == WV_PRODUCT_NOCTUA)
-		return "WireView Pro II Noctua Edition";
+	if (vendor != WV_VENDOR_TG)
+		return NULL;
+	switch (product) {
+	case WV_PRODUCT_PRO2:   return "WireView Pro II";
+	case WV_PRODUCT_NOCTUA: return "WireView Pro II Noctua Edition";
+	case WV_PRODUCT_WV2:    return "WireView II";
+	case WV_PRODUCT_WV2_PH: return "WireView II Phanteks Edition";
+	}
 	return NULL;
 }
+
+/* A device of the WireView II family. */
+static int is_wv2(uint8_t vendor, uint8_t product)
+{
+	return vendor == WV_VENDOR_TG &&
+	       (product == WV_PRODUCT_WV2 || product == WV_PRODUCT_WV2_PH);
+}
+
+/* The WireView II's DeviceConfigStructV0, its only config layout. */
+#define WV2_CONFIG_SIZE 52
 
 /* A GET_DEVICE_INFO reply. */
 struct wv_devinfo {
@@ -786,10 +803,11 @@ static int cmd_write_config(const char *path)
 
 	size_t nbytes = slen / 2;
 	/* payload: [config_version:1][config_data] */
-	/* Determine config version from data size.
-	 * V0 config = 72 bytes, V1 config = 74 bytes. */
+	/* Determine config version from data size: on the WireView Pro II
+	 * 72 bytes for v0, 74 for v1, 96 for v2; on the WireView II 52 for
+	 * v0. The daemon refuses a size that does not fit its device. */
 	uint8_t cfg_ver;
-	if (nbytes == 72)
+	if (nbytes == 72 || nbytes == WV2_CONFIG_SIZE)
 		cfg_ver = 0;
 	else if (nbytes == 74)
 		cfg_ver = 1;
@@ -797,7 +815,8 @@ static int cmd_write_config(const char *path)
 		cfg_ver = 2;
 	else {
 		fprintf(stderr, "wireviewctl: unexpected config size %zu bytes "
-			"(expected 72 for v0, 74 for v1, or 96 for v2)\n", nbytes);
+			"(expected 72 for v0, 74 for v1, or 96 for v2 on a WireView "
+			"Pro II; 52 on a WireView II)\n", nbytes);
 		return 1;
 	}
 
@@ -882,17 +901,37 @@ static int send_byte_command(uint8_t wcmd, const char *op, uint8_t val)
 
 static int cmd_screen(const char *name)
 {
-	for (const struct name_val *s = screen_cmds; s->name; s++) {
-		if (strcmp(name, s->name) == 0) {
-			if (send_byte_command(WCMD_SCREEN_CMD, "screen", s->val))
-				return 1;
-			printf("screen: %s\n", name);
-			return 0;
+	const struct name_val *s = screen_cmds;
+
+	while (s->name && strcmp(name, s->name) != 0)
+		s++;
+	if (!s->name) {
+		fprintf(stderr, "wireviewctl: unknown screen command '%s'\n"
+			"Valid: main, simple, current, temp, status, same, pause, resume\n", name);
+		return 1;
+	}
+	/* The WireView II family has no screen; the daemon refuses the
+	 * command, but says only that it failed. Over HTTP the daemon's
+	 * refusal is all there is. */
+	if (!g_host) {
+		uint8_t *data = NULL;
+		uint16_t len = 0;
+		struct wv_devinfo di;
+
+		if (sock_command(WCMD_GET_DEVICE_INFO, NULL, 0, &data, &len) < 0)
+			return 1;
+		int ok = parse_device_info(data, len, &di) == 0;
+		free(data);
+		if (ok && is_wv2(di.vendor, di.product)) {
+			fprintf(stderr, "wireviewctl: the %s has no screen\n",
+				edition_name(di.vendor, di.product));
+			return 1;
 		}
 	}
-	fprintf(stderr, "wireviewctl: unknown screen command '%s'\n"
-		"Valid: main, simple, current, temp, status, same, pause, resume\n", name);
-	return 1;
+	if (send_byte_command(WCMD_SCREEN_CMD, "screen", s->val))
+		return 1;
+	printf("screen: %s\n", name);
+	return 0;
 }
 
 static const struct name_val nvm_cmds[] = {
@@ -3029,6 +3068,46 @@ struct __attribute__((packed)) wv_frame {
 
 _Static_assert(sizeof(struct wv_frame) == 100, "SensorStruct size mismatch");
 
+/* The WireView II family's SensorStruct: a fan tachometer after the duty
+ * moves the pins 4 bytes on. ts[2] and ts[3] are reserved. */
+struct __attribute__((packed)) wv_frame_wv2 {
+	int16_t  ts[4];
+	uint16_t vdd;
+	uint8_t  fan_duty;
+	uint8_t  _pad1;
+	uint16_t fan_tach;
+	uint16_t _pad_tach;
+	struct wv_frame_pin pins[6];
+	uint32_t total_power;
+	uint32_t total_current;
+	uint16_t avg_voltage;
+	uint8_t  hpwr_cap;
+	uint8_t  _pad2;
+	uint16_t fault_status;
+	uint16_t fault_log;
+};
+
+_Static_assert(sizeof(struct wv_frame_wv2) == 104, "WireView II SensorStruct size");
+
+/* A WireView II frame in the Pro II layout, as wireviewd converts it: the
+ * reserved temperatures out of range (absent), the tachometer dropped. */
+static void frame_from_wv2(const struct wv_frame_wv2 *w, struct wv_frame *f)
+{
+	memset(f, 0, sizeof(*f));
+	f->ts[0] = w->ts[0];
+	f->ts[1] = w->ts[1];
+	f->ts[2] = f->ts[3] = INT16_MAX;
+	f->vdd = w->vdd;
+	f->fan_duty = w->fan_duty;
+	memcpy(f->pins, w->pins, sizeof(f->pins));
+	f->total_power = w->total_power;
+	f->total_current = w->total_current;
+	f->avg_voltage = w->avg_voltage;
+	f->hpwr_cap = w->hpwr_cap;
+	f->fault_status = w->fault_status;
+	f->fault_log = w->fault_log;
+}
+
 /* One serial port --serial uses. */
 struct wv_port {
 	char     tty[PATH_MAX];
@@ -3052,7 +3131,7 @@ struct wv_port {
 static struct wv_port g_ports[WV_MAXPORT];
 static int g_nports;
 
-#define SER_UNSUPPORTED (-2)	/* a WireView II: known, not supported */
+#define SER_UNSUPPORTED (-2)	/* a Thermal Grizzly product this tool does not know */
 
 /* The USB device behind SYS_CLASS_TTY/name: walk up its sysfs path to
  * the first directory with idVendor, whose name is the USB port path
@@ -3242,8 +3321,7 @@ static int ser_identify_once(struct wv_port *p)
 	p->product = b[1];
 	p->fw = b[2];
 	if (!edition_name(b[0], b[1]))
-		return b[0] == WV_VENDOR_TG && (b[1] == 0x07 || b[1] == 0x08) ?
-		       SER_UNSUPPORTED : -1;
+		return b[0] == WV_VENDOR_TG ? SER_UNSUPPORTED : -1;
 	if (ser_cmd(p, CMD_READ_UID, p->uid, 12) < 0)
 		return -1;
 	for (int i = 0; i < 12; i++)
@@ -3260,7 +3338,8 @@ static int ser_identify_once(struct wv_port *p)
 	 * Read all of it, so no tail of it can land in the next reply. */
 	p->cfg_ver = 0;
 	if (ser_cmd(p, CMD_READ_CONFIG, b, 4) == 0) {
-		size_t size = b[2] == 0 ? 72 : b[2] == 1 ? 74 : 96;
+		size_t size = is_wv2(p->vendor, p->product) ? WV2_CONFIG_SIZE :
+			      b[2] == 0 ? 72 : b[2] == 1 ? 74 : 96;
 
 		p->cfg_ver = b[2];
 		ser_read(p->fd, b + 4, size - 4, 1000);
@@ -3268,8 +3347,8 @@ static int ser_identify_once(struct wv_port *p)
 	return 0;
 }
 
-/* Ask p what it is. 0 for a supported device, SER_UNSUPPORTED for a
- * WireView II, -1 if it did not answer as a WireView. */
+/* Ask p what it is. 0 for a supported device, SER_UNSUPPORTED for another
+ * Thermal Grizzly product, -1 if it did not answer as a WireView. */
 static int ser_identify(struct wv_port *p)
 {
 	int rc = ser_identify_once(p);
@@ -3299,8 +3378,15 @@ static int ser_frame_sane(const struct wv_frame *f)
 static int ser_frame(struct wv_port *p, struct wv_frame *f)
 {
 	for (int tries = 0; tries < 3; tries++) {
-		if (ser_cmd(p, CMD_READ_SENSOR_VALUES, f, sizeof(*f)) < 0)
+		if (is_wv2(p->vendor, p->product)) {
+			struct wv_frame_wv2 w;
+
+			if (ser_cmd(p, CMD_READ_SENSOR_VALUES, &w, sizeof(w)) < 0)
+				return -1;
+			frame_from_wv2(&w, f);
+		} else if (ser_cmd(p, CMD_READ_SENSOR_VALUES, f, sizeof(*f)) < 0) {
 			return -1;
+		}
 		if (ser_frame_sane(f))
 			return 0;
 	}
@@ -3490,12 +3576,12 @@ static int ser_setup(int quiet)
 		rc = ser_identify(p);
 		if (rc < 0) {
 			if (!quiet && rc == SER_UNSUPPORTED)
-				fprintf(stderr, "wireviewctl: %s: a WireView II (%02X%02X), "
-					"which wireviewctl does not support yet\n",
+				fprintf(stderr, "wireviewctl: %s: a Thermal Grizzly product "
+					"(%02X%02X) that wireviewctl does not support\n",
 					p->tty, p->vendor, p->product);
 			else if (!quiet)
 				fprintf(stderr, "wireviewctl: %s did not answer as a "
-					"WireView Pro II\n", p->tty);
+					"WireView\n", p->tty);
 			ser_close(p);
 			continue;
 		}

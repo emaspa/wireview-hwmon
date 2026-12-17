@@ -1,8 +1,15 @@
 # wireview-hwmon
 
-Linux hwmon driver and daemon for the [Thermal Grizzly WireView Pro II](https://www.thermal-grizzly.com/en/wireview-pro-ii-gpu/s-tg-wv-p2) power monitor. Exposes voltage, current, power, and temperature sensor data through the standard Linux hwmon subsystem.
+Linux hwmon driver and daemon for the [Thermal Grizzly WireView Pro II](https://www.thermal-grizzly.com/en/wireview-pro-ii-gpu/s-tg-wv-p2) and WireView II power monitors. Exposes voltage, current, power, and temperature sensor data through the standard Linux hwmon subsystem.
 
-Both editions of the WireView Pro II are supported: the original and the WireView Pro II Noctua Edition, which speaks the same protocol.
+Supported devices:
+
+| Product id | Device | Notes |
+|---|---|---|
+| `EF05` | WireView Pro II | |
+| `EF06` | WireView Pro II Noctua Edition | same protocol as the Pro II |
+| `EF07` | WireView II | see [WireView II](#wireview-ii) |
+| `EF08` | [WireView II Phanteks Edition](https://www.thermal-grizzly.com/en/wireview-ii-phanteks-edition/s-tg-wv-2-ph) | see [WireView II](#wireview-ii) |
 
 Several devices on one PC are supported (since 1.9.0): each gets its own hwmon device, and every command can address any of them. See [Several devices](#several-devices).
 
@@ -11,12 +18,12 @@ Works standalone or alongside the [wireview-linux](https://github.com/emaspa/wir
 ## How it works
 
 ```
-WireView Pro II (USB, up to 8) → wireviewd (serial) → kernel module → /sys/class/hwmon/ → monitoring tools
+WireView (USB, up to 8) → wireviewd (serial) → kernel module → /sys/class/hwmon/ → monitoring tools
                                  └─────────→ HTTP /sensors, /metrics (opt-in) → LAN: other hosts, the GUI app, wireviewctl, Prometheus
 ```
 
 - **wireview_hwmon.ko** - Kernel module that creates a virtual hwmon device per WireView
-- **wireviewd** - Userspace daemon that reads each device over serial, feeds the kernel module, and (opt-in) publishes readings + accepts authenticated commands over the LAN. It tells the two editions apart by the product id the device reports (`EF05` WireView Pro II, `EF06` Noctua Edition) and passes it on to clients
+- **wireviewd** - Userspace daemon that reads each device over serial, feeds the kernel module, and (opt-in) publishes readings + accepts authenticated commands over the LAN. It tells the devices apart by the product id they report (`EF05` to `EF08`, see the table above), reads each family's own sensor frame and config, and passes the product id on to clients
 - **wireviewctl** - CLI tool for querying sensors, sending commands, firmware flashing (`flash`), and a `top` live monitor
 
 ## Installation
@@ -126,7 +133,7 @@ is proprietary and not covered by the GPL, see
 #### Requirements
 
 - Linux 6.8 or newer with kernel headers (`linux-headers-$(uname -r)`); older kernels are not tested
-- A Thermal Grizzly WireView Pro II device connected via USB
+- A Thermal Grizzly WireView Pro II or WireView II connected via USB
 - `gcc` and `make`
 
 ## Build
@@ -399,6 +406,33 @@ wireviewctl --device 4E46 info
 wireviewctl --device 1 screen temp
 sensors 'wireview*'
 ```
+
+## WireView II
+
+The WireView II (`EF07`) and the WireView II Phanteks Edition (`EF08`) speak
+the Pro II's commands with a sensor frame and a config of their own, as
+Thermal Grizzly's WireView software 1.0.8 defines them. Both are driven from
+2.0.0, with these differences:
+
+- **Temperatures**: two onboard sensors, `temp1` and `temp2`. There are no
+  external sensors, so `temp3_input` and `temp4_input` report no data, as an
+  unplugged probe does on a Pro II.
+- **Fan**: `pwm1` is the duty the device reports. The Phanteks Edition is
+  passively cooled; its tachometer is not published.
+- **No screen**: `wireviewctl screen` and the socket's screen command are
+  refused, and nothing reaches the device.
+- **Config**: 52 bytes, version 0. `read-config` returns it and
+  `write-config` takes a file of exactly that size; a Pro II config is
+  refused.
+- **Firmware**: there is no WireView II image in this package, and
+  `wireviewctl flash` refuses the bundled Pro II image for these devices.
+- **The WireView app** (wireview-linux) does not know this family yet. It
+  shows the readings `wireviewd` publishes but leaves the device's settings
+  alone.
+
+Support follows Thermal Grizzly's software, not a test on a real unit: if
+yours reads wrong, please open an issue with `wireviewctl info` and
+`wireviewctl sensors` output.
 
 ## Example `sensors` output
 
@@ -1052,7 +1086,7 @@ The GET_DEVICE_INFO payload is:
 | 12 | UID |
 | n + 1 | build string, NUL-terminated (at most 32 characters) |
 | 1 | vendor id (`0xEF`, Thermal Grizzly) |
-| 1 | product id (`0x05` WireView Pro II, `0x06` WireView Pro II Noctua Edition) |
+| 1 | product id (`0x05` WireView Pro II, `0x06` WireView Pro II Noctua Edition, `0x07` WireView II, `0x08` WireView II Phanteks Edition) |
 
 The vendor and product id came in with wireview-hwmon 1.7.0. They follow the
 build string's NUL, so a client that reads the build string up to the first
@@ -1102,10 +1136,11 @@ default**: no port is opened unless you enable it.
   faults, fan duty, PSU cap, energy, firmware build; see the example under
   [`wireviewctl sensors` output](#wireviewctl-sensors-output)). Open, read-only;
   the same endpoint the GUI app and `wireviewctl top` consume. `devices` has one
-  entry per connected device, the primary first, and is empty with no device. `name` is the edition (`"WireView Pro II"` or
-  `"WireView Pro II Noctua Edition"`) and `hwRev` its vendor and product id in
-  uppercase hex, as Thermal Grizzly's own client writes them (`"EF05"`,
-  `"EF06"`); daemons before 1.7.0 sent `"WireView Pro II"` and `""`.
+  entry per connected device, the primary first, and is empty with no device. `name` is the edition (`"WireView Pro II"`,
+  `"WireView Pro II Noctua Edition"`, `"WireView II"` or `"WireView II
+  Phanteks Edition"`) and `hwRev` its vendor and product id in uppercase hex,
+  as Thermal Grizzly's own client writes them (`"EF05"` to `"EF08"`); daemons
+  before 1.7.0 sent `"WireView Pro II"` and `""`.
 - **`GET /metrics`** - the same readings for Prometheus (see
   [below](#prometheus-get-metrics)). Open, read-only.
 - **`GET /config`** - the device's current configuration, so a remote editor can
