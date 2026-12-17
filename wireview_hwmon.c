@@ -46,6 +46,10 @@
 #define WIREVIEW_VERSION_V2 2       /* still accepted, without energy */
 #define WIREVIEW_STALE_MS 5000
 
+/* fan_duty of a device without a fan (the WireView II Phanteks Edition):
+ * pwm1 reports no data. */
+#define WIREVIEW_FAN_NONE 0xFF
+
 /* energy_uj of a v2 frame; any negative value means "not available" */
 #define WIREVIEW_ENERGY_NA S64_MIN
 
@@ -65,7 +69,7 @@ struct wireview_hwmon_data {
 	__s32 total_current_ma;    /* total current (mA) */
 	__s32 avg_voltage_mv;      /* average voltage (mV) */
 	__s32 vdd_mv;              /* supply voltage (mV) */
-	__u8  fan_duty;            /* fan duty 0-100% */
+	__u8  fan_duty;            /* fan duty 0-100%, WIREVIEW_FAN_NONE: no fan */
 	__u8  psu_cap;             /* PSU capability enum */
 	__u16 fault_status;        /* active fault bitmask */
 	__u16 fault_log;           /* historical fault bitmask */
@@ -323,7 +327,7 @@ static struct miscdevice wireview_misc = {
  * Temps:     temp1-temp4 = Onboard In, Onboard Out, External 1, External 2;
  *            tempN_alarm on all
  * Energy:    energy1 = Total (from v3 frames only)
- * Fan:       pwm1 = fan duty 0-255
+ * Fan:       pwm1 = fan duty 0-255; no data on a device without a fan
  * Intrusion: intrusion0_alarm = any active fault,
  *            intrusion1_alarm = any logged fault
  * Extra:     fault_status_raw, fault_log_raw = raw fault bitmasks;
@@ -612,9 +616,12 @@ static int wireview_read(struct device *dev, enum hwmon_sensor_types type,
 			*val = min_t(s64, priv->data.energy_uj, LONG_MAX);
 		break;
 	case hwmon_pwm:
-		*val = DIV_ROUND_CLOSEST(min_t(unsigned int,
-					       priv->data.fan_duty, 100) * 255,
-					 100);
+		if (priv->data.fan_duty == WIREVIEW_FAN_NONE)
+			ret = -ENODATA;
+		else
+			*val = DIV_ROUND_CLOSEST(min_t(unsigned int,
+						       priv->data.fan_duty, 100) * 255,
+						 100);
 		break;
 	case hwmon_intrusion:
 		if (channel == 0)

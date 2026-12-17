@@ -1119,6 +1119,13 @@ static void test_editions(void)
 	CHECK_EQ_INT(edition_family(0xEF, 8), WV_FAMILY_WV2);
 	CHECK_EQ_INT(edition_family(0xEE, 8), WV_FAMILY_PRO2);
 
+	/* Only the Phanteks Edition has no fan. */
+	CHECK(edition_has_fan(0xEF, 5));
+	CHECK(edition_has_fan(0xEF, 6));
+	CHECK(edition_has_fan(0xEF, 7));
+	CHECK(!edition_has_fan(0xEF, 8));
+	CHECK(edition_has_fan(0xEF, 9));
+
 	/* Unknown Thermal Grizzly products are reported, others ignored. */
 	CHECK(is_unsupported_tg(0xEF, 9));
 	CHECK(is_unsupported_tg(0xEF, 0));

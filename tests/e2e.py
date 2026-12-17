@@ -676,7 +676,7 @@ def start_edition(tmp, product_id, listen, name, port=None):
         fd.pack_sensors
     dev = fd.FakeWireView(fw_version=FW_VERSION, uid=UID, build=BUILD,
                           product_id=product_id,
-                          sensors=pack(pins=PINS, fan=0, tach=1500)
+                          sensors=pack(pins=PINS, fan=37, tach=0)
                           if product_id in fd.WV2_PRODUCTS
                           else pack(pins=PINS))
     dev.start()
@@ -774,9 +774,10 @@ def run_wireview2(tmp):
               "Phanteks Edition: the pins come from offset 16, past the "
               "tachometer", f"{err} {mv} {ma}")
         check(temps == (35500, 40000, -2**31, -2**31) and vdd == 3300 and
-              fan == 0,
+              fan == 0xFF,
               "Phanteks Edition: two onboard temperatures, the reserved "
-              "two absent, Vdd and duty in place", f"{temps} {vdd} {fan}")
+              "two absent, Vdd in place, no fan (duty 0xFF)",
+              f"{temps} {vdd} {fan}")
 
         status, data = request(sock, WCMD_GET_DEVICE_INFO)
         check(status == RESP_OK and data[1] == 0 and
@@ -793,9 +794,10 @@ def run_wireview2(tmp):
         d = (doc.get("devices") or [{}])[0]
         check(d.get("hwRev") == "EF08" and d.get("name") == name and
               d.get("tempInC") == 35.5 and d.get("tempOutC") == 40.0 and
-              d.get("ext1C") == -100.0 and d.get("ext2C") == -100.0,
+              d.get("ext1C") == -100.0 and d.get("ext2C") == -100.0 and
+              "fan" not in d and d.get("faultStatus") == 0,
               "Phanteks Edition: GET /sensors names it, external "
-              "temperatures -100", body[:400])
+              "temperatures -100, no fan", body[:400])
         _, _, body = http_get(port, "/metrics")
         samples, bad = parse_metrics(body)
         temp_sensors = sorted(dict(lab).get("sensor", "")
@@ -805,9 +807,10 @@ def run_wireview2(tmp):
               metric(samples, "wireview_firmware_info", device=UID_HEX,
                      version=str(FW_VERSION), build=BUILD.decode(),
                      product="EF08", edition=name) == 1 and
-              len(temp_sensors) == 2,
+              len(temp_sensors) == 2 and
+              not any(n == "wireview_fan_duty_ratio" for n, _ in samples),
               "Phanteks Edition: /metrics has product EF08, two "
-              "temperatures", f"bad {bad[:3]} temps {temp_sensors}")
+              "temperatures, no fan duty", f"bad {bad[:3]} temps {temp_sensors}")
 
         # Config: 52 bytes, version 0, both ways.
         status, data = request(sock, WCMD_READ_CONFIG)
@@ -873,7 +876,7 @@ def run_wireview2(tmp):
             d = {}
         check(r.returncode == 0 and d.get("name") == name and
               d.get("hwRev") == "EF08" and d.get("tempInC") == 35.5 and
-              d.get("ext1C") == -100.0 and
+              d.get("ext1C") == -100.0 and "fan" not in d and
               d.get("pinVoltage") == [p[0] / 1000 for p in PINS] and
               d.get("pinCurrent") == [p[1] / 1000 for p in PINS],
               "Phanteks Edition: wireviewctl --serial reads its frame",

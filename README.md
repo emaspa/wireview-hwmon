@@ -302,7 +302,7 @@ Running `./wireviewd` by hand, as in the Quick start, is not sandboxed.
 | External Temp 2 | `temp4_input` | millidegrees C |
 | Total Energy | `energy1_input` | microjoules since wireviewd started |
 | PSU Capability | `power1_cap` | microwatts (600/450/300/150 W; no data if unknown) |
-| Fan Duty | `pwm1` | 0-255 |
+| Fan Duty | `pwm1` | 0-255; no data on a device without a fan (WireView II Phanteks Edition) |
 | Per-channel alarms | `temp1_alarm` - `temp4_alarm`, `curr1_alarm` - `curr7_alarm`, `power1_alarm` | 0/1 |
 | Fault Status | `intrusion0_alarm` (`intrusion0_label`) | 0/1 |
 | Fault Log | `intrusion1_alarm` (`intrusion1_label`) | 0/1 |
@@ -417,8 +417,9 @@ Thermal Grizzly's WireView software 1.0.8 defines them. Both are driven from
 - **Temperatures**: two onboard sensors, `temp1` and `temp2`. There are no
   external sensors, so `temp3_input` and `temp4_input` report no data, as an
   unplugged probe does on a Pro II.
-- **Fan**: `pwm1` is the duty the device reports. The Phanteks Edition is
-  passively cooled; its tachometer is not published.
+- **Fan**: the Phanteks Edition has no fan. Its `pwm1` reports no data, and
+  `/sensors` and `/metrics` leave the fan duty out. On the WireView II, `pwm1`
+  is the duty the device reports; its tachometer is not published.
 - **No screen**: `wireviewctl screen` and the socket's screen command are
   refused, and nothing reaches the device.
 - **Config**: 52 bytes, version 0. `read-config` returns it and
@@ -807,7 +808,7 @@ alarm_total_power: 0
 ```
 
 - `fan_duty` is in % (0-100), from `pwm1`, or from `fan1_input` on an older
-  module.
+  module. It is left out for a device without a fan.
 - `psu_cap` is from `power1_cap`, or the `psu_cap` enum on an older module;
   `unknown` when the device reports no PSU capability.
 - `energy_uj` appears when the module has `energy1_input`.
@@ -836,7 +837,7 @@ not running. So do `name` and `hwRev` (`"EF06"`, `"WireView Pro II Noctua
 Edition"`) when the daemon reports the device's product; otherwise `name` is
 `"WireView Pro II"` and `hwRev` is `""`, as an older daemon writes them. A
 disconnected temperature sensor reads `-100.0`, the value the device reports
-for it. `psuCapW` is `0` when unknown, and `energyJ` is left out when the module has no `energy1_input`. `connected` is `false` when the module's readings are stale.
+for it. `psuCapW` is `0` when unknown, `fan` is left out for a device without a fan, and `energyJ` is left out when the module has no `energy1_input`. `connected` is `false` when the module's readings are stale.
 Without the module the command prints `{"devices":[]}` (with `host` and
 `appVersion`) and exits 1.
 

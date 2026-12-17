@@ -290,12 +290,17 @@ static const struct {
 	uint8_t product_id;
 	const char *name;
 	enum wv_family family;
+	int has_fan;		/* the Phanteks Edition is passively cooled */
 } wv_editions[] = {
-	{ WV_PRODUCT_PRO2,         "WireView Pro II",                WV_FAMILY_PRO2 },
-	{ WV_PRODUCT_PRO2_NOCTUA,  "WireView Pro II Noctua Edition", WV_FAMILY_PRO2 },
-	{ WV_PRODUCT_WV2,          "WireView II",                    WV_FAMILY_WV2 },
-	{ WV_PRODUCT_WV2_PHANTEKS, "WireView II Phanteks Edition",   WV_FAMILY_WV2 },
+	{ WV_PRODUCT_PRO2,         "WireView Pro II",                WV_FAMILY_PRO2, 1 },
+	{ WV_PRODUCT_PRO2_NOCTUA,  "WireView Pro II Noctua Edition", WV_FAMILY_PRO2, 1 },
+	{ WV_PRODUCT_WV2,          "WireView II",                    WV_FAMILY_WV2,  1 },
+	{ WV_PRODUCT_WV2_PHANTEKS, "WireView II Phanteks Edition",   WV_FAMILY_WV2,  0 },
 };
+
+/* fan_duty in the hwmon frame of a device without a fan: pwm1 then
+ * reports no data (as WIREVIEW_FAN_NONE in the module). */
+#define WIREVIEW_FAN_NONE 0xFF
 
 /* Edition name of a supported device, or NULL if this daemon does not
  * drive that vendor/product. */
@@ -307,6 +312,16 @@ static const char *edition_name(uint8_t vendor_id, uint8_t product_id)
 		if (wv_editions[i].product_id == product_id)
 			return wv_editions[i].name;
 	return NULL;
+}
+
+/* Does a supported device have a fan? Unknown devices count as having one. */
+static int edition_has_fan(uint8_t vendor_id, uint8_t product_id)
+{
+	if (vendor_id == WV_VENDOR_TG)
+		for (size_t i = 0; i < sizeof(wv_editions) / sizeof(wv_editions[0]); i++)
+			if (wv_editions[i].product_id == product_id)
+				return wv_editions[i].has_fan;
+	return 1;
 }
 
 /* Family of a supported device (WV_FAMILY_PRO2 for anything else). */
@@ -975,7 +990,8 @@ static int write_hwmon(struct wv_device *d, const struct sensor_struct *ss)
 	hd.total_current_ma = (int32_t)ss->total_current;
 	hd.avg_voltage_mv = (int32_t)ss->avg_voltage;
 	hd.vdd_mv = (int32_t)ss->vdd;
-	hd.fan_duty = ss->fan_duty;
+	hd.fan_duty = edition_has_fan(d->info.vendor_id, d->info.product_id) ?
+		      ss->fan_duty : WIREVIEW_FAN_NONE;
 	hd.psu_cap = ss->hpwr_cap;
 	hd.fault_status = ss->fault_status;
 	hd.fault_log = ss->fault_log;
@@ -1865,14 +1881,20 @@ static void sensors_json_device(struct outbuf *b, const struct wv_device *d,
 		"\"pinVoltage\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
 		"\"pinCurrent\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
 		"\"tempInC\":%.1f,\"tempOutC\":%.1f,\"ext1C\":%.1f,\"ext2C\":%.1f,"
-		"\"psuCapW\":%d,\"fan\":%d,\"faultStatus\":%u,\"faultLog\":%u,"
-		"\"sumCurrentA\":%.3f,\"sumPowerW\":%.3f,\"energyJ\":%.3f}",
+		"\"psuCapW\":%d,",
 		d->uid_hex, name_js, d->info.vendor_id, d->info.product_id,
 		d->info.fw_version, build_js, ts,
 		pv[0], pv[1], pv[2], pv[3], pv[4], pv[5],
 		pc[0], pc[1], pc[2], pc[3], pc[4], pc[5],
 		t[0], t[1], t[2], t[3],
-		psu_cap_watts(last->hpwr_cap), last->fan_duty,
+		psu_cap_watts(last->hpwr_cap));
+	/* No "fan" for a device without one; clients read a missing key as
+	 * no fan (the app's int Fan defaults to 0). */
+	if (edition_has_fan(d->info.vendor_id, d->info.product_id))
+		ob_printf(b, "\"fan\":%d,", last->fan_duty);
+	ob_printf(b,
+		"\"faultStatus\":%u,\"faultLog\":%u,"
+		"\"sumCurrentA\":%.3f,\"sumPowerW\":%.3f,\"energyJ\":%.3f}",
 		last->fault_status, last->fault_log,
 		sum_c, sum_p, d->energy_uj / 1e6);
 }
@@ -2061,8 +2083,9 @@ static int build_metrics(struct outbuf *b)
 	}
 
 	prom_family(b, "wireview_fan_duty_ratio", "gauge",
-		    "Fan duty cycle, 0 to 1.");
-	EACH_UP ob_printf(b, "wireview_fan_duty_ratio{%s} %.2f\n",
+		    "Fan duty cycle, 0 to 1; devices without a fan are omitted.");
+	EACH_UP if (edition_has_fan(devs[k]->info.vendor_id, devs[k]->info.product_id))
+		ob_printf(b, "wireview_fan_duty_ratio{%s} %.2f\n",
 			  dev[k], L->fan_duty / 100.0);
 	prom_family(b, "wireview_psu_cap_watts", "gauge",
 		    "PSU power capability from the sideband pins (0 = unknown).");

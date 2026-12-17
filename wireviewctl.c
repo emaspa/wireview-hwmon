@@ -3439,7 +3439,8 @@ static void snap_from_frame(const struct wv_port *p, const struct wv_frame *f,
 			s->have_temp |= 1u << i;
 		}
 	}
-	s->fan = f->fan_duty;
+	/* The Phanteks Edition has no fan: no duty, as pwm1 reports none. */
+	s->fan = p->product == WV_PRODUCT_WV2_PH ? -1 : f->fan_duty;
 	s->psu_cap_w = f->hpwr_cap < 4 ? capw[f->hpwr_cap] : -1;
 	s->fault_status = status;
 	s->fault_log = log;
@@ -3964,14 +3965,18 @@ static void print_sensors_json(FILE *f, const struct wv_snap *snaps, int nsnap)
 		       "\"pinVoltage\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
 		       "\"pinCurrent\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
 		       "\"tempInC\":%.1f,\"tempOutC\":%.1f,\"ext1C\":%.1f,\"ext2C\":%.1f,"
-		       "\"psuCapW\":%d,\"fan\":%d,\"faultStatus\":%u,\"faultLog\":%u,"
-		       "\"sumCurrentA\":%.3f,\"sumPowerW\":%.3f",
+		       "\"psuCapW\":%d,",
 		       uid_js, name_js, s->ok ? "true" : "false",
 		       hwrev_js, fw_js, build_js, ts,
 		       pv[0], pv[1], pv[2], pv[3], pv[4], pv[5],
 		       pc[0], pc[1], pc[2], pc[3], pc[4], pc[5],
 		       t[0], t[1], t[2], t[3],
-		       s->psu_cap_w > 0 ? s->psu_cap_w : 0, s->fan > 0 ? s->fan : 0,
+		       s->psu_cap_w > 0 ? s->psu_cap_w : 0);
+		/* No "fan" when there is no fan duty, as wireviewd writes it. */
+		if (s->fan >= 0)
+			fprintf(f, "\"fan\":%d,", s->fan);
+		fprintf(f, "\"faultStatus\":%u,\"faultLog\":%u,"
+		       "\"sumCurrentA\":%.3f,\"sumPowerW\":%.3f",
 		       s->fault_status, s->fault_log, sum_c, sum_p);
 		if (s->have_energy)
 			fprintf(f, ",\"energyJ\":%.3f", s->energy_uj / 1e6);
