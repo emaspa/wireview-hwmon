@@ -231,6 +231,17 @@ sudo modprobe wireview_hwmon
 
 You only need to generate and enroll the key once. After a kernel update, re-sign the module or rebuild with `sudo make install` and sign again.
 
+**Option 3: Run without the module** (when no key of yours can be enrolled, e.g. a distribution's own Secure Boot with kernel lockdown)
+
+`wireviewd` drives the devices without the module too: nothing appears in `/sys/class/hwmon`, but the readings stay available over HTTP. Turn the listener on for this machine only in `/etc/wireview/config`:
+
+```
+remote_enabled=1
+bind=127.0.0.1
+```
+
+Then read them with `wireviewctl --host 127.0.0.1 sensors` (or `GET http://127.0.0.1:9876/sensors`). If the module is loaded later, the running devices start feeding it at the next scan.
+
 ## Uninstall
 
 ```bash
