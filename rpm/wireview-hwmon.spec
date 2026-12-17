@@ -2,7 +2,7 @@
 
 Name:           wireview-hwmon
 # Must match the top-level VERSION file ("make check-version").
-Version:        1.9.0
+Version:        2.0.0
 Release:        1%{?dist}
 Summary:        WireView Pro II and WireView II hwmon daemon, CLI and DKMS kernel module
 
@@ -149,6 +149,30 @@ dkms status -m %{name} -v %{version} -k "$(uname -r)" 2>/dev/null | grep -q ': i
 dkms remove -m %{name} -v %{version} --all --rpm_safe_upgrade 2>/dev/null || true
 
 %changelog
+* Thu Dec 17 2026 Emanuele Sparvoli <sparvoli@gmail.com> - 2.0.0-1
+- wireviewctl --serial reads a WireView itself, with neither the kernel module
+  nor wireviewd: devices, info, build and sensors. It is for immutable
+  distributions such as Bazzite and for anywhere the module cannot be
+  installed. It leaves alone a port that wireviewd or the WireView app holds,
+  as root too, and gives the port its settings back. Thanks to RavenK92 for
+  the request (#4).
+- wireviewctl sensors --format prints one line per device from a template,
+  such as "{total_power_w:0} W {max_pin_current_a} A". --watch repeats it, and
+  --output replaces a file atomically each time, so an overlay such as
+  MangoHud can show the readings. The README has a MangoHud recipe.
+- The WireView II and the WireView II Phanteks Edition (EF07, EF08) are
+  supported. Their sensor frame and config differ from the Pro II's and they
+  have no screen, so screen commands are refused. The layouts follow Thermal
+  Grizzly's WireView software 1.0.8; no unit was available for testing.
+- Without the kernel module, wireviewd now drives the devices while its LAN
+  listener is on (remote_enabled=1) and serves the readings over HTTP. That
+  covers systems where the module cannot load, such as Secure Boot without an
+  enrolled key. With the listener off it leaves the ports free for the
+  WireView app's direct-serial mode and for wireviewctl --serial. Thanks to
+  martinmose (#3).
+- A Thermal Grizzly product that wireviewd does not know is still reported
+  once and left alone, now as "Thermal Grizzly product N is not supported".
+
 * Mon Nov 23 2026 Emanuele Sparvoli <sparvoli@gmail.com> - 1.9.0-1
 - Several WireViews on one PC. wireviewd drives every WireView it finds, up
   to 8, and the kernel module gives each its own hwmon device. The first
