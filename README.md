@@ -233,14 +233,13 @@ You only need to generate and enroll the key once. After a kernel update, re-sig
 
 **Option 3: Run without the module** (when no key of yours can be enrolled, e.g. a distribution's own Secure Boot with kernel lockdown)
 
-`wireviewd` drives the devices without the module too: nothing appears in `/sys/class/hwmon`, but the readings stay available over HTTP. Turn the listener on for this machine only in `/etc/wireview/config`:
+Without the module nothing appears in `/sys/class/hwmon`, and the readings can leave `wireviewd` only over HTTP. So without the module `wireviewd` drives the devices only while its LAN listener is enabled; otherwise it leaves the serial ports free for the WireView app's direct-serial mode and for [`wireviewctl --serial`](#without-the-module-or-the-daemon---serial), which need no module either. To have `wireviewd` serve the readings, turn the listener on for this machine only:
 
-```
-remote_enabled=1
-bind=127.0.0.1
+```bash
+sudo wireviewctl config set remote_enabled=1 bind=127.0.0.1
 ```
 
-Then read them with `wireviewctl --host 127.0.0.1 sensors` (or `GET http://127.0.0.1:9876/sensors`). If the module is loaded later, the running devices start feeding it at the next scan.
+Then read them with `wireviewctl --host 127.0.0.1 sensors` (or `GET http://127.0.0.1:9876/sensors`). While `wireviewd` holds the ports, the app's direct-serial mode cannot open them. Turning the listener off again (`remote_enabled=0`) frees them at the next scan, within 3 s. If the module is loaded later, the running devices start feeding it at the next scan.
 
 ## Uninstall
 

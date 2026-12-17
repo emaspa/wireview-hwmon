@@ -1336,15 +1336,21 @@ def run_serial(tmp):
 
 def run_no_hwmon(tmp):
     """No /dev/wireview-hwmon (the module is not loaded, or Secure Boot
-    lockdown refused it): the device still runs and its readings reach
-    HTTP; once the module shows up the running device feeds it, with no
-    reconnect."""
+    lockdown refused it). With the LAN listener off the daemon leaves the
+    port alone, free for the app's direct-serial mode; with it on, the
+    device runs and its readings reach HTTP; turning it off again lets go
+    of the port. Once the module shows up the running device feeds it,
+    with no reconnect."""
     hwpath = os.path.join(tmp, "hwmon")
     if os.path.exists(hwpath):
         os.unlink(hwpath)
     port = free_port()
-    with open(os.path.join(tmp, "config"), "w") as f:
-        f.write(f"remote_enabled=1\nbind=127.0.0.1\nport={port}\n")
+    cfg = os.path.join(tmp, "config")
+
+    def listener(on):
+        with open(cfg, "w") as f:
+            f.write(f"remote_enabled={int(on)}\nbind=127.0.0.1\nport={port}\n")
+    listener(False)
     dev = fd.FakeWireView(fw_version=FW_VERSION, uid=UID, build=BUILD,
                           sensors=fd.pack_sensors(pins=PINS))
     dev.start()
@@ -1353,21 +1359,50 @@ def run_no_hwmon(tmp):
         [os.path.join(tmp, "wireviewd"), "-i", "100", "-d", dev.path],
         env=daemon_env(), stdout=out, stderr=subprocess.STDOUT)
     hwmon = None
+
+    def text():
+        return open(out.name).read()
     try:
+        check(wait_until(lambda: "leaving the serial ports free" in text(), 10),
+              "no hwmon, listener off: the daemon says it leaves the ports free",
+              text()[-400:])
+        time.sleep(0.5)
+        check(dev.vendor_queries == 0 and dev.polls == 0,
+              "no hwmon, listener off: the port is not touched",
+              f"{dev.vendor_queries} queries, {dev.polls} polls")
+
         def sensors():
             if http_refused(port):
                 return []
             return json.loads(http_get(port, "/sensors")[2])["devices"]
+        listener(True)
+        daemon.send_signal(signal.SIGHUP)
         check(wait_until(lambda: sensors(), 10),
-              "no hwmon: the device runs and GET /sensors carries it")
+              "no hwmon: with the listener on the device runs and GET /sensors "
+              "carries it")
         d = sensors()[0] if sensors() else {}
         check(d.get("id") == UID_HEX, "no hwmon: GET /sensors names the device",
               str(d)[:200])
-        text = open(out.name).read()
-        check("serving readings over the socket and HTTP only" in text and
-              "(no hwmon)" in text and "failed to open" not in text,
+        check("serving readings over HTTP only" in text() and
+              "(no hwmon)" in text() and "failed to open" not in text(),
               "no hwmon: reported once, without an open error per device",
-              text[-400:])
+              text()[-400:])
+
+        listener(False)
+        daemon.send_signal(signal.SIGHUP)
+        check(wait_until(lambda: text().count("leaving the serial ports free") == 2,
+                         10),
+              "no hwmon: turning the listener off is reported", text()[-400:])
+        time.sleep(0.3)
+        polls = dev.polls
+        time.sleep(0.5)
+        check(dev.polls == polls, "no hwmon: the listener off lets go of the port",
+              f"{polls} -> {dev.polls} polls")
+
+        listener(True)
+        daemon.send_signal(signal.SIGHUP)
+        check(wait_until(lambda: sensors(), 10),
+              "no hwmon: the listener on again brings the device back")
         polls = dev.polls
         hwmon = HwmonSink(hwpath)
         # The next scan (every 3 s) finds the module.
@@ -1376,7 +1411,7 @@ def run_no_hwmon(tmp):
               f"{hwmon.size()} hwmon bytes")
         check(dev.polls > polls and daemon.poll() is None,
               "no hwmon: the device kept running when the module appeared")
-        check("devices feed hwmon" in open(out.name).read(),
+        check("devices feed hwmon" in text(),
               "no hwmon: the module's arrival is reported")
     finally:
         stop_daemon(daemon, "no-hwmon daemon")

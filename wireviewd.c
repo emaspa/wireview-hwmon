@@ -339,8 +339,12 @@ static struct wv_device g_devs[MAX_DEVICES];
  * it has one instance, which only the primary device feeds. */
 static int g_hwmon_legacy;
 
-/* HWMON_DEV was missing at the last scan: devices run without hwmon. */
+/* HWMON_DEV was missing at the last scan: devices run without hwmon,
+ * and only while the LAN listener is enabled (see rescan()). */
 static int g_no_hwmon;
+/* What rescan() last reported: 0 module there, 1 HTTP only, 2 ports
+ * left free. */
+static int g_no_hwmon_said;
 
 /* Write-command auth for the HTTP POST /command endpoint. */
 static char g_secret[128];      /* shared HMAC secret; empty => writes disabled */
@@ -3470,23 +3474,47 @@ static void rescan(char user_paths[][256], int nuser, int interval_ms)
 	said_none = 0;
 
 	/* Without the module (not built, or refused by Secure Boot lockdown)
-	 * devices still run, readings going to the socket and HTTP only.
-	 * When it shows up, the devices already up bind to it. */
-	if (access(HWMON_DEV, W_OK) < 0) {
-		if (!g_no_hwmon) {
-			fprintf(stderr, "wireviewd: %s not available (load wireview_hwmon module); "
-				"serving readings over the socket and HTTP only\n", HWMON_DEV);
-			wlog("WARN", "%s not available: serving readings over the socket "
-			     "and HTTP only", HWMON_DEV);
+	 * the readings can leave the daemon only over HTTP: the socket has no
+	 * sensor command. So devices run then only while the LAN listener is
+	 * enabled. With it off, the ports stay free, as before, for the
+	 * WireView app's direct-serial mode and wireviewctl --serial, which
+	 * the app uses whenever no hwmon device is there. When the module
+	 * shows up, the devices already up bind to it. */
+	int no_hwmon = access(HWMON_DEV, W_OK) < 0;
+	int mode = !no_hwmon ? 0 : g_http_enabled ? 1 : 2;
+
+	if (mode != g_no_hwmon_said) {
+		if (mode == 1) {
+			fprintf(stderr, "wireviewd: %s not available (load wireview_hwmon "
+				"module); serving readings over HTTP only\n", HWMON_DEV);
+			wlog("WARN", "%s not available: serving readings over HTTP only",
+			     HWMON_DEV);
+		} else if (mode == 2) {
+			fprintf(stderr, "wireviewd: %s not available (load wireview_hwmon "
+				"module) and the LAN listener is off: leaving the serial "
+				"ports free (remote_enabled=1 serves readings over HTTP "
+				"without the module)\n", HWMON_DEV);
+			wlog("WARN", "%s not available and the LAN listener is off: "
+			     "serial ports left free", HWMON_DEV);
+		} else if (g_no_hwmon_said) {
+			printf("wireviewd: %s available, devices feed hwmon\n", HWMON_DEV);
+			wlog("INFO", "%s available: devices feed hwmon", HWMON_DEV);
 		}
-		g_no_hwmon = 1;
-	} else if (g_no_hwmon) {
+		g_no_hwmon_said = mode;
+	}
+	if (!no_hwmon && g_no_hwmon) {
 		g_no_hwmon = 0;
-		printf("wireviewd: %s available, devices feed hwmon\n", HWMON_DEV);
-		wlog("INFO", "%s available: devices feed hwmon", HWMON_DEV);
 		for (int j = 0; j < MAX_DEVICES; j++)
 			if (dev_connected(&g_devs[j]))
 				hwmon_attach(&g_devs[j]);
+	}
+	g_no_hwmon = no_hwmon;
+	if (mode == 2) {
+		/* The listener was turned off by a reload: let go. */
+		for (int j = 0; j < MAX_DEVICES; j++)
+			if (dev_connected(&g_devs[j]))
+				device_disconnect(&g_devs[j]);
+		return;
 	}
 
 	if (!pending)
