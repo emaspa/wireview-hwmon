@@ -2677,6 +2677,77 @@ static void test_write_atomic(void)
 	CHECK_EQ_INT(write_atomic(path, "x", 1), -1);
 }
 
+/* Put a fake dfu-util first on PATH: "-l" prints list, a flash logs its
+ * arguments to dfu-args and reports success. Returns 0 when it is in place. */
+static int fake_dfu_util(const char *list)
+{
+	char script[2 * PATH_MAX], path[PATH_MAX];
+
+	write_file("dfu-list", list, strlen(list));
+	snprintf(script, sizeof(script),
+		 "#!/bin/sh\n"
+		 "case \"$1\" in\n"
+		 "--version) exit 0;;\n"
+		 "-l) exec cat '%s/dfu-list';;\n"
+		 "esac\n"
+		 "echo \"$*\" > '%s/dfu-args'\n"
+		 "echo 'File downloaded successfully'\n", g_tmpdir, g_tmpdir);
+	snprintf(path, sizeof(path), "%s", write_file("dfu-util", script, strlen(script)));
+	return chmod(path, 0755);
+}
+
+/* Without the daemon the target's USB port is not known. One bootloader is
+ * still one device, however many alt settings dfu-util lists for it, and
+ * dfu-util is pointed at its port so it ignores other DFU devices. */
+#define DFU_ALT(id, port, alt)							\
+	"Found DFU: [" id "] ver=0200, devnum=9, cfg=1, intf=0, path=\"" port	\
+	"\", alt=" alt ", name=\"x\", serial=\"TEST\"\n"
+#define DFU_STM32(port)	\
+	DFU_ALT("0483:df11", port, "3") DFU_ALT("0483:df11", port, "2")	\
+	DFU_ALT("0483:df11", port, "1") DFU_ALT("0483:df11", port, "0")
+
+static void test_flash_no_daemon_dfu(void)
+{
+	static char out[16384], image[PATH_MAX];
+	char path[PATH_MAX], args[512] = "";
+	const char *old = getenv("PATH");
+	char *saved = strdup(old ? old : "/usr/bin:/bin");
+	FILE *fp;
+
+	if (fake_dfu_util(DFU_ALT("1a6e:089a", "1-2", "0") DFU_STM32("1-4")) != 0) {
+		CHECK(!"could not create the fake dfu-util");
+		free(saved);
+		return;
+	}
+	snprintf(path, sizeof(path), "%s:%s", g_tmpdir, saved);
+	setenv("PATH", path, 1);
+
+	CHECK_EQ_INT(dfu_devices(NULL), 1);
+	CHECK_EQ_INT(dfu_devices("1-4"), 1);
+	CHECK_EQ_INT(dfu_devices("1-2"), 0);
+
+	write_gate_image(image, "dfu-image.hex", 0xEF, 5, 5, "TG-WV-PRO2-FW_20260902_0741");
+	CHECK_EQ_INT(flash_no_stdin(image, 1, 0, out), 0);
+	snprintf(path, sizeof(path), "%s/dfu-args", g_tmpdir);
+	fp = fopen(path, "r");
+	CHECK(fp != NULL);
+	if (fp) {
+		CHECK(fgets(args, sizeof(args), fp) != NULL);
+		fclose(fp);
+	}
+	CHECK(strstr(args, "-p 1-4 ") != NULL);
+	unlink(path);
+
+	/* Two STM32 bootloaders are still refused, before anything is written. */
+	fake_dfu_util(DFU_STM32("1-4") DFU_STM32("1-5"));
+	CHECK_EQ_INT(dfu_devices(NULL), 2);
+	CHECK_EQ_INT(flash_no_stdin(image, 1, 0, out), 1);
+	CHECK(access(path, F_OK) != 0);
+
+	setenv("PATH", saved, 1);
+	free(saved);
+}
+
 int main(void)
 {
 	if (!mkdtemp(g_tmpdir)) {
@@ -2707,6 +2778,7 @@ int main(void)
 	test_flash_verdict();
 	test_flash_check();
 	test_cmd_flash_gates();
+	test_flash_no_daemon_dfu();
 	test_config_show();
 	test_config_validate();
 	test_config_rewrite();
