@@ -1542,14 +1542,62 @@ static int dfu_devices(const char *usb_path)
 	FILE *p = popen("dfu-util -l 2>/dev/null", "r");
 	if (!p) return 0;
 	char line[512], want[48];
+	char seen[8][64];
 	int found = 0;
 
+	/* dfu-util prints one line per alt setting (flash, option bytes, OTP,
+	 * ...), so count distinct USB port paths, not lines. */
 	snprintf(want, sizeof(want), "path=\"%s\"", usb_path ? usb_path : "");
-	while (fgets(line, sizeof(line), p))
-		if (strstr(line, "[0483:df11]") && (!usb_path || strstr(line, want)))
+	while (fgets(line, sizeof(line), p)) {
+		if (!strstr(line, "[0483:df11]") || (usb_path && !strstr(line, want)))
+			continue;
+		char key[64] = "";
+		const char *ps = strstr(line, "path=\"");
+		if (ps) {
+			ps += 6;
+			size_t n = strcspn(ps, "\"");
+			if (n >= sizeof(key)) n = sizeof(key) - 1;
+			memcpy(key, ps, n);
+			key[n] = 0;
+		}
+		int dup = 0;
+		for (int i = 0; i < found && i < 8; i++)
+			if (strcmp(seen[i], key) == 0) { dup = 1; break; }
+		if (!dup) {
+			if (found < 8) strcpy(seen[found], key);
 			found++;
+		}
+	}
 	pclose(p);
 	return found;
+}
+
+/* The USB port path of the only STM32 DFU bootloader attached, into out.
+ * 0 on success, -1 if none or several. Without the daemon the target's port
+ * is not known, and dfu-util -d alone also counts other DFU-capable devices
+ * (a Coral Edge TPU in DFU mode, for one), so flash pins the port this way. */
+static int dfu_single_path(char *out, size_t outsz)
+{
+	if (dfu_devices(NULL) != 1)
+		return -1;
+	FILE *p = popen("dfu-util -l 2>/dev/null", "r");
+	if (!p) return -1;
+	char line[512];
+	int rc = -1;
+	while (fgets(line, sizeof(line), p)) {
+		const char *ps;
+		if (rc == 0 || !strstr(line, "[0483:df11]") || !(ps = strstr(line, "path=\"")))
+			continue;
+		ps += 6;
+		size_t n = strcspn(ps, "\"");
+		if (n == 0 || n >= outsz)
+			continue;
+		memcpy(out, ps, n);
+		out[n] = 0;
+		rc = 0;
+	}
+	pclose(p);
+	return rc;
 }
 
 /* The device flash addresses, from the daemon's list: the --device one,
@@ -1681,6 +1729,12 @@ static int cmd_flash(const char *path, int yes, int force)
 			free(img);
 			return 1;
 		}
+	}
+
+	static char found_path[48];
+	if (!usb_path && dfu_single_path(found_path, sizeof(found_path)) == 0) {
+		usb_path = found_path;
+		printf("bootloader on USB port %s\n", usb_path);
 	}
 
 	char tmp[] = "/tmp/wireviewctl-fw-XXXXXX";
