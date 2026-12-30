@@ -1,3 +1,25 @@
+wireview-hwmon (2.0.2~26.04.1) resolute; urgency=medium
+
+  * wireviewctl flash works without wireviewd. It counted one WireView in
+    bootloader mode as four devices and refused to flash. It now counts USB
+    ports, and still refuses when several bootloaders are attached.
+  * Without wireviewd, wireviewctl flash points dfu-util at the WireView's USB
+    port, so another device in DFU mode (a Coral Edge TPU, for one) no longer
+    stops it. Thanks to @gneitzke (#5).
+
+ -- Emanuele Sparvoli <sparvoli@gmail.com>  Wed, 30 Dec 2026 11:01:29 +0000
+
+wireview-hwmon (2.0.2~24.04.1) noble; urgency=medium
+
+  * wireviewctl flash works without wireviewd. It counted one WireView in
+    bootloader mode as four devices and refused to flash. It now counts USB
+    ports, and still refuses when several bootloaders are attached.
+  * Without wireviewd, wireviewctl flash points dfu-util at the WireView's USB
+    port, so another device in DFU mode (a Coral Edge TPU, for one) no longer
+    stops it. Thanks to @gneitzke (#5).
+
+ -- Emanuele Sparvoli <sparvoli@gmail.com>  Wed, 30 Dec 2026 11:01:29 +0000
+
 wireview-hwmon (2.0.1~26.04.1) resolute; urgency=medium
 
   * The WireView II Phanteks Edition has no fan, so it reports no fan duty:

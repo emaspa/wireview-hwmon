@@ -2,7 +2,7 @@
 
 Name:           wireview-hwmon
 # Must match the top-level VERSION file ("make check-version").
-Version:        2.0.1
+Version:        2.0.2
 Release:        1%{?dist}
 Summary:        WireView Pro II and WireView II hwmon daemon, CLI and DKMS kernel module
 
@@ -149,6 +149,14 @@ dkms status -m %{name} -v %{version} -k "$(uname -r)" 2>/dev/null | grep -q ': i
 dkms remove -m %{name} -v %{version} --all --rpm_safe_upgrade 2>/dev/null || true
 
 %changelog
+* Wed Dec 30 2026 Emanuele Sparvoli <sparvoli@gmail.com> - 2.0.2-1
+- wireviewctl flash works without wireviewd. It counted one WireView in
+  bootloader mode as four devices and refused to flash. It now counts USB
+  ports, and still refuses when several bootloaders are attached.
+- Without wireviewd, wireviewctl flash points dfu-util at the WireView's USB
+  port, so another device in DFU mode (a Coral Edge TPU, for one) no longer
+  stops it. Thanks to @gneitzke (#5).
+
 * Thu Dec 17 2026 Emanuele Sparvoli <sparvoli@gmail.com> - 2.0.1-1
 - The WireView II Phanteks Edition has no fan, so it reports no fan duty: pwm1
   reads as no data, and /sensors, /metrics and wireviewctl --serial leave the
